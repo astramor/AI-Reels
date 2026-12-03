@@ -18,7 +18,7 @@ from core.span_contract import (
 )
 from domains.highlights.parser import HighlightParser
 from domains.video.renderer import gpu_semaphore
-from core.commands import run_command, ProcessRegistry
+from core.commands import run_command, redact_command, ProcessRegistry
 
 # --- Logging Configuration ---
 LOG_DIR = Path("logs")
@@ -33,7 +33,9 @@ logger.add(
     encoding="utf-8"
 )
 
-VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".mp3", ".wav", ".webm"}
+VIDEO_ONLY_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm"}
+AUDIO_ONLY_EXTS = {".mp3", ".wav"}
+VIDEO_EXTS = VIDEO_ONLY_EXTS | AUDIO_ONLY_EXTS
 
 
 def signal_handler(sig, frame):
@@ -53,17 +55,18 @@ signal.signal(signal.SIGINT, signal_handler)
 signal.signal(signal.SIGTERM, signal_handler)
 
 
-def run(cmd, *, env=None, dry_run=False, cwd=None):
+def run(cmd, *, env=None, dry_run=False, cwd=None, timeout=None):
+    safe_cmd = redact_command([str(c) for c in cmd])
     if dry_run:
-        logger.info(f"▶ (DRY-RUN) {' '.join(shlex.quote(str(c)) for c in cmd)}")
+        logger.info(f"▶ (DRY-RUN) {' '.join(shlex.quote(c) for c in safe_cmd)}")
         return 0
     
     try:
-        logger.info(f"▶ {' '.join(shlex.quote(str(c)) for c in cmd)}")
+        logger.info(f"▶ {' '.join(shlex.quote(c) for c in safe_cmd)}")
         if env and env.get("CT2_USE_CUDNN") == "0":
             logger.debug("  (ENV) CT2_USE_CUDNN=0")
             
-        run_command(cmd, cwd=cwd, env=env, capture_output=False)
+        run_command(cmd, cwd=cwd, env=env, capture_output=False, timeout=timeout)
         return 0
     except Exception as e:
         logger.error(f"❌ Command failed: {e}")
@@ -229,18 +232,28 @@ def sanitize_stem(raw_stem: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", raw_stem)
 
 
-def find_whisper_json(out_dir: Path, stem: str) -> Path:
-    cand = out_dir / f"{stem}.json"
-    if cand.exists():
-        return cand
+def _find_whisper_artifact(
+    out_dir: Path, stem: str, suffix: str, raw_stem: str = None
+):
+    candidates = [out_dir / f"{stem}{suffix}"]
+    if raw_stem and raw_stem != stem:
+        candidates.append(out_dir / f"{raw_stem}{suffix}")
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    if out_dir.exists():
+        for cand in sorted(out_dir.glob(f"*{suffix}")):
+            if sanitize_stem(cand.stem) == stem:
+                return cand
     return None
 
 
-def find_whisper_srt(out_dir: Path, stem: str) -> Path:
-    cand = out_dir / f"{stem}.srt"
-    if cand.exists():
-        return cand
-    return None
+def find_whisper_json(out_dir: Path, stem: str, raw_stem: str = None) -> Path:
+    return _find_whisper_artifact(out_dir, stem, ".json", raw_stem=raw_stem)
+
+
+def find_whisper_srt(out_dir: Path, stem: str, raw_stem: str = None) -> Path:
+    return _find_whisper_artifact(out_dir, stem, ".srt", raw_stem=raw_stem)
 
 
 def render_clip(item, vid, reels_out, summ_dir, stem, args):
@@ -336,20 +349,26 @@ def process_pre_cuts(
     windows = data.get("sermon_windows", {})
     if not windows:
         return
+    sanitized_windows = {sanitize_stem(str(k)): v for k, v in windows.items()}
     raw_dir.mkdir(parents=True, exist_ok=True)
     input_dir.mkdir(parents=True, exist_ok=True)
     for vid in raw_dir.glob("*"):
         if vid.suffix.lower() not in VIDEO_EXTS:
             continue
         stem = sanitize_stem(vid.stem)
-        if stem in windows:
-            entry = windows[stem]
+        entry = (
+            windows.get(vid.stem)
+            or windows.get(stem)
+            or sanitized_windows.get(stem)
+        )
+        if entry:
             start_str = entry.get("start", "00:00:00")
             end_str = entry.get("end", None)
             if not end_str:
                 continue
-            # Audio-only WAV extraction avoids keyframe/stream-copy timestamp drift.
-            target_file = input_dir / f"{vid.stem}.wav"
+            # Frame-accurate MP4 pre-cut avoids keyframe stream-copy drift while
+            # keeping the video stream intact for face tracking and 9:16 rendering.
+            target_file = input_dir / f"{vid.stem}.mp4"
             if target_file.exists() and not force:
                 continue
             s_sec = parse_time_to_seconds(start_str)
@@ -362,8 +381,8 @@ def process_pre_cuts(
             cmd = [
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-ss", str(start_str), "-to", str(end_str), "-i", str(vid),
-                "-vn", "-af", "highpass=f=80,lowpass=f=8000",
-                "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
                 str(target_file),
             ]
             run(cmd)
@@ -374,7 +393,6 @@ def process_pre_cuts(
 
 def setup_argparse(defaults):
     ap = argparse.ArgumentParser()
-    ap.set_defaults(**defaults)
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--raw_dir", default="raw_videos")
     ap.add_argument("--input_dir", required=False)
@@ -383,13 +401,13 @@ def setup_argparse(defaults):
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
 
-    ap.add_argument("--whisper", action="store_true")
+    ap.add_argument("--whisper", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--whisper-model", default="large-v3")
     ap.add_argument("--whisper-device", default="cuda")
     ap.add_argument("--whisper-batch-size", type=int, default=16)
     ap.add_argument("--whisper-language", default="de")
     ap.add_argument("--whisper-compute-type", default="float16")
-    ap.add_argument("--whisper-vad", action="store_true")
+    ap.add_argument("--whisper-vad", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--no-cudnn", action="store_true")
 
     ap.add_argument("--summarizer-script", default="srt_summarizer_local.py")
@@ -400,11 +418,11 @@ def setup_argparse(defaults):
     ap.add_argument("--max-highlights", type=int, default=12)
     ap.add_argument("--sermon-start")
     ap.add_argument("--sermon-end")
-    ap.add_argument("--auto-sermon", action="store_true")
+    ap.add_argument("--auto-sermon", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--min-sermon-minutes", type=int, default=10)
-    ap.add_argument("--fix-spelling", action="store_true")
+    ap.add_argument("--fix-spelling", action=argparse.BooleanOptionalAction, default=False)
 
-    ap.add_argument("--build-spans", action="store_true")
+    ap.add_argument("--build-spans", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--spans-script", default="build_highlight_spans.py")
     ap.add_argument("--target-count", type=int, default=6)
     ap.add_argument("--span-min", type=int, default=15)
@@ -413,7 +431,7 @@ def setup_argparse(defaults):
     ap.add_argument("--title-max", type=int, default=10)
     ap.add_argument("--end-boundary", default="end")
     ap.add_argument("--end-forward-tol", type=int, default=2)
-    ap.add_argument("--llm-titles", action="store_true")
+    ap.add_argument("--llm-titles", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--church-yaml", default="besuchen.md")
 
     ap.add_argument("--llm-model", default=None)
@@ -422,30 +440,30 @@ def setup_argparse(defaults):
     ap.add_argument("--openrouter-api-key", default=None)
     ap.add_argument("--gemini-model", default=None)
 
-    ap.add_argument("--render", action="store_true")
-    ap.add_argument("--confirm-spans", action="store_true")
-    ap.add_argument("--confirm-subtitles", action="store_true")
+    ap.add_argument("--render", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--confirm-spans", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--confirm-subtitles", action=argparse.BooleanOptionalAction, default=False)
 
-    ap.add_argument("--reel", action="store_true")
-    ap.add_argument("--loudnorm", action="store_true")
-    ap.add_argument("--fade-in", action="store_true")
+    ap.add_argument("--reel", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--loudnorm", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--fade-in", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--fade-in-sec", type=float, default=0.5)
-    ap.add_argument("--fade-out", action="store_true")
+    ap.add_argument("--fade-out", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--fade-sec", type=float, default=1.5)
-    ap.add_argument("--overlay-title", action="store_true")
+    ap.add_argument("--overlay-title", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--overlay-fontsize", type=int, default=40)
     ap.add_argument("--overlay-margin-top", type=int, default=140)
     ap.add_argument("--subtitle-fontsize", type=int, default=32)
     ap.add_argument("--subtitle-style", default=None)
-    ap.add_argument("--export-srt", action="store_true")
-    ap.add_argument("--reencode", action="store_true")
-    ap.add_argument("--nvenc", action="store_true")
+    ap.add_argument("--export-srt", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--reencode", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--nvenc", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--crf", type=int, default=20)
     ap.add_argument("--preset", default="veryfast")
     ap.add_argument("--audio-bitrate", default="192k")
-    ap.add_argument("--blur-bg", action="store_true")
+    ap.add_argument("--blur-bg", action=argparse.BooleanOptionalAction, default=False)
 
-    ap.add_argument("--color-grade", action="store_true")
+    ap.add_argument("--color-grade", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--music-dir")
     ap.add_argument("--music-volume", type=float)
     ap.add_argument("--ducking-threshold", type=float, default=0.08)
@@ -458,21 +476,22 @@ def setup_argparse(defaults):
     ap.add_argument("--max-window", type=float, default=60.0)
     ap.add_argument("--srt-min-first", type=float, default=0.6)
 
-    ap.add_argument("--face-center", action="store_true")
-    ap.add_argument("--face-track", action="store_true")
+    ap.add_argument("--face-center", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--face-track", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--face-sample-rate", type=float, default=3.0)
     ap.add_argument("--face-min-conf", type=float, default=0.6)
     ap.add_argument("--face-smooth-sec", type=float, default=0.6)
     ap.add_argument("--face-keys", type=int, default=10)
-    ap.add_argument("--face-detect-on-start", action="store_true")
-    ap.add_argument("--face-first-robust", action="store_true")
+    ap.add_argument("--face-detect-on-start", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--face-first-robust", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--face-first-range", type=float, default=1.0)
     ap.add_argument("--face-first-grid", type=float, default=0.4)
     ap.add_argument("--face-first-steps", type=int, default=3)
     ap.add_argument("--face-first-sample-rate", type=float, default=8.0)
-    ap.add_argument("--face-use-pose-fallback", action="store_true")
+    ap.add_argument("--face-use-pose-fallback", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--face-forward-probe", type=float, default=0.0)
     ap.add_argument("--fallback-third", default="none")
+    ap.set_defaults(**defaults)
     return ap
 
 
@@ -545,10 +564,11 @@ def execute_summarizer(srt_file, summ_dir, predigt_srt, defaults, args):
         ]
     if args.llm_provider:
         s_cmd += ["--llm-provider", args.llm_provider]
+    sub_env = os.environ.copy()
     if getattr(args, "gemini_api_key", None):
-        s_cmd += ["--gemini-api-key", args.gemini_api_key]
+        sub_env["GEMINI_API_KEY"] = args.gemini_api_key
     if getattr(args, "openrouter_api_key", None):
-        s_cmd += ["--openrouter-api-key", args.openrouter_api_key]
+        sub_env["OPENROUTER_API_KEY"] = args.openrouter_api_key
 
     provider = (args.llm_provider or settings.llm_provider).lower()
     if provider in ("gemini", "gemini-api") and args.gemini_model:
@@ -567,7 +587,10 @@ def execute_summarizer(srt_file, summ_dir, predigt_srt, defaults, args):
 
     if "summarizer_preset" in defaults:
         s_cmd += ["--preset", defaults["summarizer_preset"]]
-    run(s_cmd, dry_run=args.dry_run)
+    summarizer_timeout = getattr(args, "summarizer_timeout", None)
+    if summarizer_timeout:
+        s_cmd += ["--timeout", str(summarizer_timeout)]
+    run(s_cmd, env=sub_env, dry_run=args.dry_run, timeout=summarizer_timeout)
 
 
 def execute_span_builder(hl_md, predigt_srt, spans_md, spans_json, args, transcription_json=None):
@@ -594,16 +617,19 @@ def execute_span_builder(hl_md, predigt_srt, spans_md, spans_json, args, transcr
         "--title-max",
         str(args.title_max),
     ]
+    if getattr(args, "min_gap_sec", None) is not None:
+        b_cmd += ["--min-gap-sec", str(args.min_gap_sec)]
     if getattr(args, "llm_provider", None):
         b_cmd += ["--llm-provider", args.llm_provider]
     if getattr(args, "llm_model", None):
         b_cmd += ["--llm-model", args.llm_model]
     if getattr(args, "gemini_model", None):
         b_cmd += ["--gemini-model", args.gemini_model]
+    sub_env = os.environ.copy()
     if getattr(args, "gemini_api_key", None):
-        b_cmd += ["--gemini-api-key", args.gemini_api_key]
+        sub_env["GEMINI_API_KEY"] = args.gemini_api_key
     if getattr(args, "openrouter_api_key", None):
-        b_cmd += ["--openrouter-api-key", args.openrouter_api_key]
+        sub_env["OPENROUTER_API_KEY"] = args.openrouter_api_key
     if transcription_json and Path(transcription_json).exists():
         b_cmd += ["--transcription-json", str(transcription_json)]
     if args.llm_titles:
@@ -612,7 +638,7 @@ def execute_span_builder(hl_md, predigt_srt, spans_md, spans_json, args, transcr
         b_cmd.append("--no-llm")
     if args.church_yaml:
         b_cmd += ["--church-yaml", str(args.church_yaml)]
-    run(b_cmd, dry_run=args.dry_run)
+    run(b_cmd, env=sub_env, dry_run=args.dry_run)
 
 
 def execute_render_orchestration(vid, stem, summ_dir, json_file, predigt_srt, spans_json, out_reels, args):
@@ -691,8 +717,13 @@ def execute_render_orchestration(vid, stem, summ_dir, json_file, predigt_srt, sp
         })
 
     if args.confirm_subtitles:
-        print(f"\n✋ PAUSE: 'Endkontrolle' für {len(render_queue)} Clips. ENTER zum Rendern...")
-        input()
+        if sys.stdin.isatty():
+            print(f"\n✋ PAUSE: 'Endkontrolle' für {len(render_queue)} Clips. ENTER zum Rendern...")
+            input()
+        else:
+            logger.warning(
+                "Nicht-interaktive Konsole erkannt – überspringe 'confirm_subtitles'-Pause."
+            )
 
     # Final logic for each item before rendering.
     # Finalized spans keep their authoritative boundaries; edited subtitle
@@ -736,13 +767,25 @@ def execute_render_orchestration(vid, stem, summ_dir, json_file, predigt_srt, sp
         with gpu_semaphore:
             render_clip(item, vid, reels_out, summ_dir, stem, args)
 
-    with ThreadPoolExecutor(max_workers=settings.max_parallel_renders) as executor:
-        futures = [
-            executor.submit(render_with_semaphore, item, vid, reels_out, summ_dir, stem, args)
-            for item in render_queue
-        ]
-        for future in futures:
-            future.result() # Warten auf Abschluss und Fehler abfangen
+    try:
+        with ThreadPoolExecutor(max_workers=settings.max_parallel_renders) as executor:
+            futures = [
+                executor.submit(render_with_semaphore, item, vid, reels_out, summ_dir, stem, args)
+                for item in render_queue
+            ]
+            for future in futures:
+                future.result() # Warten auf Abschluss und Fehler abfangen
+    finally:
+        for item in render_queue:
+            for temp_key in ("temp_srt", "temp_json"):
+                temp_path = item.get(temp_key)
+                if temp_path and Path(temp_path).exists():
+                    try:
+                        Path(temp_path).unlink()
+                    except OSError as exc:
+                        logger.warning(
+                            f"Konnte temporäre Datei {temp_path} nicht löschen: {exc}"
+                        )
 
 
 def main():
@@ -782,21 +825,35 @@ def main():
     if args.manifest:
         process_pre_cuts(raw_inp, inp, Path(args.manifest), out_whisper, args.force)
 
-    files = sorted([f for f in inp.iterdir() if f.suffix.lower() in VIDEO_EXTS])
+    raw_files = sorted([f for f in inp.iterdir() if f.suffix.lower() in VIDEO_EXTS])
+    files_by_stem = {}
+    for f in raw_files:
+        stem_key = sanitize_stem(f.stem)
+        existing = files_by_stem.get(stem_key)
+        if existing is None or (
+            existing.suffix.lower() in AUDIO_ONLY_EXTS
+            and f.suffix.lower() in VIDEO_ONLY_EXTS
+        ):
+            files_by_stem[stem_key] = f
+    files = list(files_by_stem.values())
     logger.info(f"Verarbeite {len(files)} Videos...")
 
     for vid in files:
         stem = sanitize_stem(vid.stem)
         logger.info(f"=== {stem} ===")
 
-        json_file = find_whisper_json(out_whisper / stem, stem)
-        srt_file = find_whisper_srt(out_whisper / stem, stem)
+        json_file = find_whisper_json(out_whisper / stem, stem, raw_stem=vid.stem)
+        srt_file = find_whisper_srt(out_whisper / stem, stem, raw_stem=vid.stem)
 
         if args.whisper:
             if not (json_file and srt_file) or args.force:
                 execute_transcription(vid, stem, out_whisper / stem, args)
-                json_file = find_whisper_json(out_whisper / stem, stem)
-                srt_file = find_whisper_srt(out_whisper / stem, stem)
+                json_file = find_whisper_json(
+                    out_whisper / stem, stem, raw_stem=vid.stem
+                )
+                srt_file = find_whisper_srt(
+                    out_whisper / stem, stem, raw_stem=vid.stem
+                )
             else:
                 logger.info("✅ Whisper Daten vorhanden.")
 
@@ -833,10 +890,20 @@ def main():
                 logger.info("ℹ️  Spans vorhanden.")
 
             if args.confirm_spans:
-                input(f"\n✋ PAUSE: Prüfe '{spans_json}'. ENTER weiter...")
+                if sys.stdin.isatty():
+                    input(f"\n✋ PAUSE: Prüfe '{spans_json}'. ENTER weiter...")
+                else:
+                    logger.warning(
+                        "Nicht-interaktive Konsole erkannt – überspringe 'confirm_spans'-Pause."
+                    )
 
         if args.render and spans_json.exists():
-            execute_render_orchestration(vid, stem, summ_dir, json_file, predigt_srt, spans_json, out_reels, args)
+            if vid.suffix.lower() in AUDIO_ONLY_EXTS:
+                logger.warning(
+                    f"⚠️ Überspringe Video-Rendering für Audio-only-Datei: {vid.name}"
+                )
+            else:
+                execute_render_orchestration(vid, stem, summ_dir, json_file, predigt_srt, spans_json, out_reels, args)
 
     logger.info("Fertig.")
 

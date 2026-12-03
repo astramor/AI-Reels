@@ -35,7 +35,7 @@ if [ ! -f "$SRT_PATH" ]; then
     # CT2_USE_CUDNN=0 wird oft benötigt, wenn cuDNN Probleme macht (siehe config.yaml no_cudnn: true)
     export CT2_USE_CUDNN=0
     
-    $WHISPER_CMD "$FILE" \
+    "$WHISPER_CMD" "$FILE" \
         --model large-v3 \
         --language de \
         --output_format all \
@@ -46,10 +46,12 @@ if [ ! -f "$SRT_PATH" ]; then
     
     # Sicherstellen, dass die Datei jetzt existiert
     if [ ! -f "$SRT_PATH" ]; then
-        # Fallback: Suche nach der generierten Datei
-        GENERATED_SRT=$(ls "${VIDEO_DIR}/${BASENAME}"*.srt | head -n 1)
-        if [ -n "$GENERATED_SRT" ] && [ -f "$GENERATED_SRT" ]; then
-            mv "$GENERATED_SRT" "$SRT_PATH"
+        # Fallback: Suche nach der generierten Datei (safe glob, kein ls)
+        shopt -s nullglob
+        GENERATED_SRTS=("${VIDEO_DIR}/${BASENAME}"*.srt)
+        shopt -u nullglob
+        if [ "${#GENERATED_SRTS[@]}" -gt 0 ] && [ -f "${GENERATED_SRTS[0]}" ]; then
+            mv -- "${GENERATED_SRTS[0]}" "$SRT_PATH"
         fi
     fi
 else
@@ -65,7 +67,7 @@ else
     PYTHON_CMD="python"
 fi
 
-$PYTHON_CMD video_highlight_pipeline_smart.py \
+"$PYTHON_CMD" video_highlight_pipeline_smart.py \
     --video "$FILE" \
     --srt_input "$SRT_PATH" \
     --transcription_json "$JSON_PATH" \

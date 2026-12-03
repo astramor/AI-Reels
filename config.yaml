@@ -47,7 +47,6 @@ export_srt: true
 loudnorm: true
 fade_in: true
 fade_in_sec: 0.15
-fade_sec: 1.5
 fade_out: true
 fade_sec: 1.0
 overlay_title: true
@@ -76,7 +75,6 @@ blur_bg: true
 llm_provider: "openai"
 llm_model: "ds41"
 openai_base_url: "http://127.0.0.1:18080/v1"
-openai_api_key: ""
 
 # --- Vorheriges Produktiv-Setup (deaktiviert): ---
 # llm_provider: "ollama"

@@ -136,7 +136,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             logger.info("NVIDIA NVENC Hardware-Beschleunigung aktiviert.")
         else:
             settings.nvenc = False
-            logger.warning("NVENC 'h264_nvenc' nicht verfügbar. Automatischer Fallback auf CPU (libx265).")
+            logger.warning("NVENC 'h264_nvenc' nicht verfügbar. Automatischer Fallback auf CPU (libx264).")
 
     out_dir = Path(args.out_dir)
     spans_json = Path(args.spans_json) if args.spans_json else out_dir / f"{video_path.stem}_highlights.json"
@@ -184,7 +184,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             out_dir=out_dir,
             transcription_json=Path(args.transcription_json) if args.transcription_json else None,
             music_dir=Path(args.music_dir) if args.music_dir else None,
-            subtitles=Path(args.subtitles) if args.subtitles else None
+            subtitles=Path(args.subtitles) if args.subtitles else None,
+            force_rebuild=args.force,
         )
         logger.success("Pipeline erfolgreich abgeschlossen!")
         return 0

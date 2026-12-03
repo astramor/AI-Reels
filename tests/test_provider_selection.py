@@ -227,7 +227,7 @@ def test_execute_summarizer_handoff_passes_provider_model_and_key(tmp_path, monk
     captured = []
 
     def fake_run(cmd, **kwargs):
-        captured.append([str(part) for part in cmd])
+        captured.append(([str(part) for part in cmd], kwargs.get("env") or {}))
         return 0
 
     monkeypatch.setattr(batch_reels, "run", fake_run)
@@ -254,20 +254,20 @@ def test_execute_summarizer_handoff_passes_provider_model_and_key(tmp_path, monk
         {},
         args,
     )
-    command = captured[0]
+    command, env = captured[0]
     assert "--llm-provider" in command
     assert command[command.index("--llm-provider") + 1] == "openrouter"
     assert "--model" in command
     assert command[command.index("--model") + 1] == "deepseek/deepseek-v4.1-flash"
-    assert "--openrouter-api-key" in command
-    assert command[command.index("--openrouter-api-key") + 1] == "fake-openrouter-key"
+    assert "--openrouter-api-key" not in command
+    assert env.get("OPENROUTER_API_KEY") == "fake-openrouter-key"
 
 
 def test_execute_span_builder_handoff_passes_provider_model_and_key(tmp_path, monkeypatch):
     captured = []
 
     def fake_run(cmd, **kwargs):
-        captured.append([str(part) for part in cmd])
+        captured.append(([str(part) for part in cmd], kwargs.get("env") or {}))
         return 0
 
     monkeypatch.setattr(batch_reels, "run", fake_run)
@@ -294,10 +294,10 @@ def test_execute_span_builder_handoff_passes_provider_model_and_key(tmp_path, mo
         tmp_path / "spans.json",
         args,
     )
-    command = captured[0]
+    command, env = captured[0]
     assert "--llm-provider" in command
     assert command[command.index("--llm-provider") + 1] == "openrouter"
     assert "--llm-model" in command
     assert command[command.index("--llm-model") + 1] == "deepseek/deepseek-v4.1-flash"
-    assert "--openrouter-api-key" in command
-    assert command[command.index("--openrouter-api-key") + 1] == "fake-openrouter-key"
+    assert "--openrouter-api-key" not in command
+    assert env.get("OPENROUTER_API_KEY") == "fake-openrouter-key"

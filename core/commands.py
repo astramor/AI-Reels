@@ -27,13 +27,50 @@ class CommandResult:
         return self.returncode == 0
 
 
+_SENSITIVE_CLI_FLAGS = {
+    "--gemini-api-key",
+    "--openrouter-api-key",
+    "--openai-api-key",
+    "--api-key",
+    "--token",
+}
+
+
+def redact_command(command: List[str]) -> List[str]:
+    """Return a copy of command with API key / secret flag values masked."""
+    redacted: List[str] = []
+    mask_next = False
+    for raw_arg in command:
+        arg = str(raw_arg)
+        if mask_next:
+            redacted.append("***REDACTED***")
+            mask_next = False
+            continue
+        lower = arg.lower()
+        if lower in _SENSITIVE_CLI_FLAGS:
+            redacted.append(arg)
+            mask_next = True
+            continue
+        matched_prefix = next(
+            (flag for flag in _SENSITIVE_CLI_FLAGS if lower.startswith(f"{flag}=")),
+            None,
+        )
+        if matched_prefix:
+            flag_name = arg.split("=", 1)[0]
+            redacted.append(f"{flag_name}=***REDACTED***")
+            continue
+        redacted.append(arg)
+    return redacted
+
+
 class CommandError(Exception):
     """Exception für fehlgeschlagene Kommandos."""
     def __init__(self, result: CommandResult):
         self.result = result
+        safe_cmd = redact_command(result.command)
         super().__init__(
             f"Command failed with exit code {result.returncode}: "
-            f"{' '.join(shlex.quote(c) for c in result.command)}\n"
+            f"{' '.join(shlex.quote(c) for c in safe_cmd)}\n"
             f"Stderr: {result.stderr.strip()}"
         )
 
@@ -109,13 +146,14 @@ def run_command(
     env: Optional[dict] = None,
     check: bool = True,
     capture_output: bool = True,
-    text: bool = True
+    text: bool = True,
+    timeout: Optional[float] = None,
 ) -> CommandResult:
     """
     Führt ein Shell-Kommando sicher aus und registriert es in der ProcessRegistry.
     Inkludiert automatisch CUDA-Bibliothekspfade aus dem venv.
     """
-    cmd_str = " ".join(shlex.quote(str(c)) for c in command)
+    cmd_str = " ".join(shlex.quote(c) for c in redact_command([str(c) for c in command]))
     logger.debug(f"Executing command: {cmd_str}")
 
     # Automatische CUDA Environment-Anpassung
@@ -136,7 +174,26 @@ def run_command(
         ProcessRegistry.register(proc)
         
         try:
-            stdout, stderr = proc.communicate()
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.communicate()
+            except Exception:
+                pass
+            timeout_result = CommandResult(
+                command=[str(c) for c in command],
+                returncode=-1,
+                stdout="",
+                stderr=f"Command timed out after {timeout}s",
+            )
+            raise CommandError(timeout_result)
         finally:
             ProcessRegistry.unregister(proc)
 
