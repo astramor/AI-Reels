@@ -1,6 +1,8 @@
 import json
 import logging
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Dict, Any, Optional, Union
 from datetime import datetime
@@ -25,8 +27,20 @@ def save_json(path: Path, data: Union[Dict[str, Any], list], overwrite: bool = T
         
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_name, path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            raise
         logger.debug(f"Saved JSON artifact to {path}")
         return path
     except Exception as e:

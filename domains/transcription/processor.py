@@ -148,14 +148,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         event_count = 0
 
-        for chunk in chunks:
+        for current_idx, chunk in enumerate(chunks):
             if not chunk:
                 continue
 
             chunk_end_abs = chunk[-1]["end"]
             chunk_end_rel = max(0.0, chunk_end_abs - start_abs)
 
-            current_idx = chunks.index(chunk)
             if current_idx < len(chunks) - 1:
                 next_start_abs = chunks[current_idx + 1][0]["start"]
                 next_start_rel = max(0.0, next_start_abs - start_abs)
@@ -171,7 +170,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
                 line_str = ""
                 for j, other_w in enumerate(chunk):
-                    txt = other_w["word"].strip()
+                    txt = self._escape_ass_text(other_w["word"].strip())
                     if j == i:
                         line_str += f"{{\\c{COL_YELLOW}}}{txt} "
                     elif j < i:
@@ -179,7 +178,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     else:
                         line_str += f"{{\\c{COL_WHITE}}}{txt} "
 
-                event_start = 0.0 if event_count == 0 else w_start_rel
+                event_start = w_start_rel
                 if hl_end_rel <= event_start:
                     hl_end_rel = event_start + 0.1
 
@@ -191,6 +190,44 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         with open(out_ass, "w", encoding="utf-8") as f:
             f.write(header + "\n".join(events))
         logger.info(f"   -> {event_count} Karaoke-Events erstellt (Präzisions-Modus).")
+
+    @staticmethod
+    def _escape_ass_text(text: str) -> str:
+        return (
+            text.replace("\\", r"\\")
+            .replace("{", r"\{")
+            .replace("}", r"\}")
+        )
+
+    def write_clipped_srt(
+        self, srt_path: Path, start_abs: float, duration: float, out_srt: Path
+    ) -> Optional[Path]:
+        """Write a clip-relative SRT file rebased to 00:00:00 for FFmpeg -ss input seeking."""
+        if not srt_path or not srt_path.exists():
+            return None
+        clip_end_abs = start_abs + duration
+        rebased: List[srt.Subtitle] = []
+        for sub in self.load_srt_file(srt_path):
+            s_sec = sub.start.total_seconds()
+            e_sec = sub.end.total_seconds()
+            if e_sec <= start_abs or s_sec >= clip_end_abs:
+                continue
+            rel_start = max(0.0, s_sec - start_abs)
+            rel_end = min(duration, e_sec - start_abs)
+            if rel_end <= rel_start:
+                continue
+            rebased.append(
+                srt.Subtitle(
+                    index=len(rebased) + 1,
+                    start=timedelta(seconds=rel_start),
+                    end=timedelta(seconds=rel_end),
+                    content=sub.content,
+                )
+            )
+        if not rebased:
+            return None
+        out_srt.write_text(srt.compose(rebased), encoding="utf-8")
+        return out_srt
 
     def load_srt_file(self, srt_path: Path) -> List[srt.Subtitle]:
         return list(srt.parse(srt_path.read_text(encoding="utf-8")))

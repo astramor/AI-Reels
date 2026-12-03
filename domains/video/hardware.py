@@ -64,7 +64,7 @@ def assert_nvenc_available(codec: str) -> None:
 def get_best_video_codec(prefer_nvenc: bool = True) -> str:
     """
     Helper to choose the best available video codec.
-    Prefers h264_nvenc if available and requested, otherwise falls back to libx265.
+    Prefers h264_nvenc if available and requested, otherwise falls back to libx264.
     
     Args:
         prefer_nvenc: Whether to attempt using NVENC.
@@ -78,8 +78,8 @@ def get_best_video_codec(prefer_nvenc: bool = True) -> str:
             if "h264_nvenc" in available:
                 logger.info("Using 'h264_nvenc' for hardware acceleration.")
                 return "h264_nvenc"
-            logger.warning("NVENC requested but 'h264_nvenc' not found. Falling back to 'libx265'.")
+            logger.warning("NVENC requested but 'h264_nvenc' not found. Falling back to 'libx264'.")
         except Exception as e:
             logger.warning(f"Error checking NVENC, falling back to CPU: {e}")
             
-    return "libx265"
+    return "libx264"

@@ -1,5 +1,6 @@
 # domains/video/renderer.py
 
+import os
 import shlex
 import subprocess
 import threading
@@ -46,6 +47,7 @@ class RenderJob:
     kwargs: Dict[str, Any] = field(default_factory=dict)
     retries: int = 0
     max_retries: int = 2
+    skip_existing: bool = False
 
 
 # Globaler Semaphore zur Steuerung der GPU-Last
@@ -56,42 +58,55 @@ render_lock = threading.Lock()
 
 def render_clip(job: RenderJob) -> Path:
     """
-    Rendert einen einzelnen Clip. Kapselt Command-Build, Ausführung und Validierung.
+    Rendert einen einzelnen Clip atomar über eine temporäre .part.mp4-Datei.
     Nutzt den globalen Semaphore zur Parallelitätsbegrenzung.
     """
     global active_renders
+    if job.skip_existing and job.out_file.exists() and job.out_file.stat().st_size > 0:
+        logger.info(f"⏭️ [Job {job.job_id}] Clip existiert bereits, überspringe: {job.out_file.name}")
+        return job.out_file
+
     renderer = FFmpegRenderer()
-    
+    tmp_out = job.out_file.with_name(f".{job.out_file.name}.part.mp4")
+
     with gpu_semaphore:
         with render_lock:
             active_renders += 1
             logger.debug(f"GPU Job gestartet. Aktive Jobs: {active_renders}/{settings.max_parallel_renders}")
-        
+
         start_time = time.time()
         logger.info(f"🚀 [Job {job.job_id}] Starte Rendering: {job.out_file.name}")
-        
+
         try:
+            job.out_file.parent.mkdir(parents=True, exist_ok=True)
             cmd = renderer.build_ffmpeg_cmd(
                 input_video=job.input_video,
                 start_ts=job.start_ts,
                 duration=job.duration,
-                out_file=job.out_file,
+                out_file=tmp_out,
                 **job.kwargs
             )
-            
+
             renderer.run_ffmpeg(cmd)
-            
-            # Validierung: Existiert die Datei und ist sie nicht leer?
-            if not job.out_file.exists():
+
+            # Validierung: Existiert die temporäre Datei und ist sie nicht leer?
+            if not tmp_out.exists():
                 raise FFmpegError(f"Output-Datei wurde nicht erstellt: {job.out_file}")
-            if job.out_file.stat().st_size == 0:
+            if tmp_out.stat().st_size == 0:
                 raise FFmpegError(f"Output-Datei ist leer: {job.out_file}")
-                
+
+            os.replace(tmp_out, job.out_file)
+
             duration = time.time() - start_time
             logger.success(f"✅ [Job {job.job_id}] Fertig in {duration:.2f}s: {job.out_file.name}")
             return job.out_file
-            
+
         except Exception as e:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
             logger.error(f"❌ [Job {job.job_id}] Rendering fehlgeschlagen: {e}")
             raise FFmpegError(str(e)) from e
         finally:
@@ -168,6 +183,19 @@ class FFmpegRenderer:
             .replace("\n", "\\\\n")
         )
 
+    @staticmethod
+    def escape_filter_path(path: Path) -> str:
+        return (
+            path.as_posix()
+            .replace("\\", "/")
+            .replace(":", "\\:")
+            .replace("'", "'\\''")
+            .replace(",", "\\,")
+            .replace(";", "\\;")
+            .replace("[", "\\[")
+            .replace("]", "\\]")
+        )
+
     def _apply_safe_margin(
         self,
         sw: int,
@@ -190,9 +218,13 @@ class FFmpegRenderer:
         return x, y
 
     def blur_bg_filter(self, target_w: int, target_h: int) -> str:
+        blur_w = max(64, (target_w // 4) // 2 * 2)
+        blur_h = max(64, (target_h // 4) // 2 * 2)
         return (
             f"split[bg][fg];"
-            f"[bg]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},gblur=sigma=20:steps=2[bg_blur];"
+            f"[bg]scale={blur_w}:{blur_h}:force_original_aspect_ratio=increase,"
+            f"crop={blur_w}:{blur_h},gblur=sigma=5:steps=2,"
+            f"scale={target_w}:{target_h}:flags=bilinear[bg_blur];"
             f"[fg]scale={target_w}:-1:flags=lanczos[fg_scaled];"
             f"[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2:format=auto,format=yuv420p"
         )
@@ -256,26 +288,27 @@ class FFmpegRenderer:
             if len(keys) == 1:
                 return str(keys[0][1])
 
-            # Effiziente Interpolations-Kette (balancierter Baum statt tiefer Verschachtelung)
-            def build_tree(k_list):
-                if len(k_list) == 1:
-                    return str(k_list[0][1])
-                mid = len(k_list) // 2
-                left = k_list[:mid]
-                right = k_list[mid:]
-                # Wenn t < t_mid, dann linker Ast, sonst rechter
-                t_mid = right[0][0]
-                
-                if len(left) == 1 and len(right) == 1:
-                    # Direkte lineare Interpolation zwischen zwei Punkten
-                    t0, v0 = left[0]
-                    t1, v1 = right[0]
-                    dt = max(1e-3, t1 - t0)
-                    return f"if(lt(t,{t1}),{v0}+({v1}-{v0})*(t-{t0})/{dt},{v1})"
-                
-                return f"if(lt(t,{t_mid}),{build_tree(left)},{build_tree(right)})"
+            segments = [(keys[i], keys[i + 1]) for i in range(len(keys) - 1)]
 
-            return build_tree(keys)
+            def build_segment_tree(
+                seg_list: List[Tuple[Tuple[float, int], Tuple[float, int]]]
+            ) -> str:
+                if len(seg_list) == 1:
+                    (t0, v0), (t1, v1) = seg_list[0]
+                    if v0 == v1 or abs(t1 - t0) < 1e-3:
+                        return str(v0)
+                    dt = round(t1 - t0, 4)
+                    return f"({v0}+({v1 - v0})*clip((t-{t0})/{dt},0,1))"
+                mid = len(seg_list) // 2
+                t_split = seg_list[mid][0][0]
+                left_expr = build_segment_tree(seg_list[:mid])
+                right_expr = build_segment_tree(seg_list[mid:])
+                return f"if(lt(t,{t_split}),{left_expr},{right_expr})"
+
+            t_first, v_first = keys[0]
+            t_last, v_last = keys[-1]
+            tree_expr = build_segment_tree(segments)
+            return f"if(lte(t,{t_first}),{v_first},if(gte(t,{t_last}),{v_last},{tree_expr}))"
 
         key_x, key_y = [], []
         for t, cx, cy in track:
@@ -307,12 +340,12 @@ class FFmpegRenderer:
         subtitles: Optional[Path] = None,
         overlay_title: Optional[str] = None,
         reencode: bool = True,
-        video_codec: str = "libx265",
+        video_codec: str = "libx264",
         audio_codec: str = "aac",
         target_w: Optional[int] = None,
         target_h: Optional[int] = None,
         cover_filter_override: Optional[str] = None,
-        loudnorm: bool = False,
+        loudnorm: bool = True,
         fade_in: bool = False,
         fade_in_sec: float = 0.5,
         fade_out: bool = False,
@@ -354,29 +387,27 @@ class FFmpegRenderer:
                 v_filters.append(self.blur_bg_filter(target_w, target_h))
             elif cover_filter_override:
                 v_filters.append(cover_filter_override)
+                v_filters.append("unsharp=3:3:0.5:3:3:0.0")
             else:
                 v_filters.append(self.cover_scale_crop_filter(target_w, target_h))
-            
-            # Subtiles Nachschärfen für hochskalierte Crops
-            v_filters.append("unsharp=3:3:0.5:3:3:0.0")
+                v_filters.append("unsharp=3:3:0.5:3:3:0.0")
 
         if color_grading:
             v_filters.append("eq=saturation=1.3:contrast=1.1:brightness=-0.02")
 
         if ass_file and ass_file.exists():
-            ass_path = (
-                str(ass_file)
-                .replace("\\", "/")
-                .replace(":", "\\:")
-                .replace("'", "'\\''")
-            )
+            ass_path = self.escape_filter_path(ass_file)
             v_filters.append(f"ass='{ass_path}'")
         elif subtitles:
-            fs = "Fontname=Arial,Fontsize=6,PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=1.2,Shadow=0,MarginV=70,Alignment=2,Bold=1".replace(
-                "'", r"\'"
+            default_style = (
+                f"Fontname=Arial,Fontsize={settings.subtitle_fontsize},"
+                "PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,"
+                "BorderStyle=1,Outline=1.2,Shadow=0,MarginV=70,Alignment=2,Bold=1"
             )
+            fs = (settings.subtitle_style or default_style).replace("'", r"\'")
+            sub_path = self.escape_filter_path(subtitles)
             v_filters.append(
-                f"subtitles='{subtitles.as_posix()}':charenc=UTF-8:force_style='{fs}'"
+                f"subtitles='{sub_path}':charenc=UTF-8:force_style='{fs}'"
             )
 
         if overlay_title:
@@ -398,13 +429,14 @@ class FFmpegRenderer:
             v_filters.append(f"fade=t=out:st={st:.3f}:d={fade_sec:.3f}")
 
         # --- AUDIO FILTER CHAIN (EBU R128 / broadcast) ---
-        af_filters = [EBU_R128_AUDIO_FILTER_CHAIN]
+        af_filters = [EBU_R128_AUDIO_FILTER_CHAIN] if loudnorm else []
 
         if music_file:
             # Voice + Music mixing logic
-            voice_chain = (
-                f"[0:a]{EBU_R128_AUDIO_FILTER_CHAIN}[voice_norm];"
-            )
+            if loudnorm:
+                voice_chain = f"[0:a]{EBU_R128_AUDIO_FILTER_CHAIN}[voice_norm];"
+            else:
+                voice_chain = "[0:a]anull[voice_norm];"
 
             music_chain = (
                 f"[1:a]volume={music_volume},"
@@ -453,7 +485,7 @@ class FFmpegRenderer:
             if af_filters:
                 cmd += ["-af", ",".join(af_filters)]
 
-        cmd += ["-c:v", video_codec]
+        cmd += ["-fps_mode", "cfr", "-c:v", video_codec]
         if "nvenc" in video_codec:
             cmd += [
                 "-rc", "vbr",
@@ -467,7 +499,7 @@ class FFmpegRenderer:
                 "-pix_fmt", "yuv420p",
             ]
         else:
-            cmd += ["-crf", str(crf), "-preset", preset]
+            cmd += ["-crf", str(crf), "-preset", preset, "-pix_fmt", "yuv420p"]
 
         cmd += [
             "-c:a",

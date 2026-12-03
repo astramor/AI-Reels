@@ -74,7 +74,7 @@ def test_get_best_video_codec_nvenc(mock_detect):
 @patch("domains.video.hardware.detect_available_nvenc_codecs")
 def test_get_best_video_codec_fallback(mock_detect):
     mock_detect.return_value = []
-    assert get_best_video_codec(prefer_nvenc=True) == "libx265"
+    assert get_best_video_codec(prefer_nvenc=True) == "libx264"
 
 def test_get_best_video_codec_no_prefer():
-    assert get_best_video_codec(prefer_nvenc=False) == "libx265"
+    assert get_best_video_codec(prefer_nvenc=False) == "libx264"

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import os
 import re
 import json
 import shutil
@@ -217,13 +218,25 @@ def prepare_render_job(
     safe_title = re.sub(r"[^a-zA-Z0-9äöüÄÖÜß]+", "_", h.label).strip("_")[:60]
     out_file = out_dir / f"{prefix or settings.prefix}{idx:02d}_{safe_title}.mp4"
 
-    # 3. Karaoke-Generierung
+    # 3. Karaoke-Generierung (oder clip-relatives SRT-Rebasing als Fallback)
     ass_file = None
+    effective_subtitles = subtitles_path
     if json_path and json_path.exists():
         ass_file = temp_dir_path / f"temp_subs_{idx}.ass"
         logger.info(f"Generiere Karaoke für Clip {idx} ({start_abs:.2f}s - {start_abs + dur:.2f}s)...")
         m_v = 280 if settings.blur_bg else 250
         sub_processor.generate_karaoke_ass(json_path, start_abs, dur, ass_file, margin_v=m_v)
+        if not ass_file.exists():
+            ass_file = None
+
+    if ass_file is None and subtitles_path and subtitles_path.exists():
+        clipped_srt = sub_processor.write_clipped_srt(
+            subtitles_path,
+            start_abs=start_abs,
+            duration=dur,
+            out_srt=temp_dir_path / f"temp_subs_{idx}.srt",
+        )
+        effective_subtitles = clipped_srt
 
     # 4. Bildausschnitt & Tracking (nur wenn kein Blur-BG)
     cover_override = None
@@ -255,7 +268,7 @@ def prepare_render_job(
                 video_path,
                 start_abs,
                 start_abs + dur,
-                sample_fps=20.0,
+                sample_fps=settings.face_sample_rate,
                 min_conf=settings.face_min_conf,
             )
             if (not track) and settings.face_use_pose_fallback:
@@ -311,10 +324,10 @@ def prepare_render_job(
     # 5. FFmpeg Command & Rendering
     kwargs = {
         "ass_file": ass_file,
-        "subtitles": subtitles_path,
+        "subtitles": effective_subtitles,
         "overlay_title": title_text,
         "reencode": settings.reencode,
-        "video_codec": "h264_nvenc" if settings.nvenc else "libx265",
+        "video_codec": "h264_nvenc" if settings.nvenc else "libx264",
         "target_w": target_w,
         "target_h": target_h,
         "cover_filter_override": cover_override,
@@ -370,7 +383,7 @@ def run_smart_pipeline(
     if settings.nvenc:
         available = detect_available_nvenc_codecs()
         if "h264_nvenc" not in available:
-            logger.warning("NVENC 'h264_nvenc' nicht verfügbar. Automatischer Fallback auf CPU (libx265).")
+            logger.warning("NVENC 'h264_nvenc' nicht verfügbar. Automatischer Fallback auf CPU (libx264).")
             settings.nvenc = False
 
     # Schritt 0: Automatische Transkription
@@ -403,7 +416,10 @@ def run_smart_pipeline(
             if settings.max_speakers:
                 whisper_cmd.extend(["--max_speakers", str(settings.max_speakers)])
         
-        run_command(whisper_cmd)
+        whisper_env = os.environ.copy()
+        if settings.no_cudnn:
+            whisper_env["CT2_USE_CUDNN"] = "0"
+        run_command(whisper_cmd, env=whisper_env)
         am.log_step("Transcription", "SUCCESS", duration_sec=time.time() - t_start)
     else:
         am.log_step("Transcription", "SKIPPED", details="Artifacts already exist")
@@ -417,7 +433,9 @@ def run_smart_pipeline(
         logger.info(f"✨ Generiere Highlights aus {srt_input.name}...")
         t_start = time.time()
         summarizer = SermonSummarizer(settings)
-        res = summarizer.process(str(srt_input), str(am.work_dir))
+        res = summarizer.process(
+            str(srt_input), str(am.work_dir), force_rebuild=force_rebuild
+        )
         
         # --- NEU: VRAM freigeben ---
         summarizer.unload()
