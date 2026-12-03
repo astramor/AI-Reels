@@ -22,7 +22,11 @@ from core.prompts import (
 )
 from core.llm_client import UnifiedLLM
 from core.time_utils import parse_time_to_seconds
-from domains.transcription.processor import filter_sermon_items
+from domains.transcription.processor import (
+    chunk_transcript_lines,
+    detect_sermon_window,
+    filter_sermon_items,
+)
 from domains.llm.errors import LLMApiError, LLMInvalidJsonError
 from domains.highlights.errors import (
     HighlightValidationError,
@@ -47,6 +51,38 @@ def _parse_sermon_boundary(value: str, label: str) -> float:
 
 def _overlaps(a: HighlightItem, b: HighlightItem) -> bool:
     return a.start < b.end and b.start < a.end
+
+
+def _select_balanced_candidates(candidates: List[dict], limit: int = 25) -> List[dict]:
+    """Deduplicate Stage-1 candidates and sample evenly across the sermon when > limit."""
+    deduped: List[dict] = []
+    seen_starts = set()
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        try:
+            validated = HighlightItem.model_validate(cand)
+        except ValidationError:
+            continue
+        key = round(validated.start, 1)
+        if key in seen_starts:
+            continue
+        seen_starts.add(key)
+        deduped.append(validated.model_dump())
+
+    deduped.sort(key=lambda item: float(item["start"]))
+    if len(deduped) <= limit:
+        return deduped
+
+    # Evenly sample across the full sermon timeline instead of truncating the ending.
+    indices = [round(i * (len(deduped) - 1) / (limit - 1)) for i in range(limit)]
+    selected = []
+    used = set()
+    for idx in indices:
+        if idx not in used:
+            used.add(idx)
+            selected.append(deduped[idx])
+    return selected
 
 
 class SermonSummarizer:
@@ -149,6 +185,8 @@ class SermonSummarizer:
         sermon_end: Optional[str] = None,
         export_sermon_srt: Optional[str] = None,
         force_rebuild: bool = False,
+        auto_sermon: bool = False,
+        min_sermon_minutes: float = 10.0,
     ):
         if (
             not isinstance(max_highlights, int)
@@ -167,6 +205,11 @@ class SermonSummarizer:
 
         t0 = items_all[0][0].start.total_seconds()
         t1 = items_all[-1][0].end.total_seconds()
+        if auto_sermon and not sermon_start and not sermon_end:
+            detected = detect_sermon_window(items_all, min_minutes=min_sermon_minutes)
+            if detected is not None:
+                t0, t1 = detected
+                logger.info(f"🎯 Auto-Sermon erkannt: {t0:.2f}s -> {t1:.2f}s")
         if sermon_start:
             t0 = _parse_sermon_boundary(sermon_start, "sermon_start")
         if sermon_end:
@@ -190,14 +233,15 @@ class SermonSummarizer:
             )
             logger.info(f"Predigt-SRT exportiert: {export_path}")
 
-        transcript_for_json = "\n".join(
-            [f"[{it.start.total_seconds():.2f}s] {txt}" for it, txt in items]
-        )
+        transcript_lines = [
+            f"[{it.start.total_seconds():.2f}s] {txt}" for it, txt in items
+        ]
+        transcript_for_json = "\n".join(transcript_lines)
         (out_dir / "transcript_predigt.txt").write_text(
             transcript_for_json, encoding="utf-8"
         )
 
-        # 1. Summary erstellen (mit Checkpoint-Resume)
+        # 1. Summary erstellen (mit Checkpoint-Resume, zeilensauberes Chunking)
         if self.llm.is_cloud_llm:
             prompt_chunk = GEMINI_PROMPT_CHUNK
             prompt_merge = GEMINI_PROMPT_MERGE
@@ -212,10 +256,9 @@ class SermonSummarizer:
             full_sum = summary_path.read_text(encoding="utf-8")
             logger.info("--- Summary aus Checkpoint geladen (summary.md) ---")
         else:
-            chunks = [
-                transcript_for_json[i : i + c_size]
-                for i in range(0, len(transcript_for_json), c_size)
-            ]
+            chunks = chunk_transcript_lines(
+                transcript_lines, max_chars=c_size, overlap_chars=0
+            )
             parts = []
             logger.info(f"--- Summary ({len(chunks)} Chunks, c_size={c_size}) ---")
             for c in chunks:
@@ -237,7 +280,7 @@ class SermonSummarizer:
                 )
             summary_path.write_text(full_sum, encoding="utf-8")
 
-        # 2. Highlights Scouting (Stage 1: Candidates via Chunking, mit Checkpoint-Resume)
+        # 2. Highlights Scouting (Stage 1: Candidates via überlappendem Chunking)
         stage1_path = out_dir / "highlights_stage1_parsed.json"
         longlist_candidates = None
         if not force_rebuild and stage1_path.exists():
@@ -255,10 +298,10 @@ class SermonSummarizer:
             logger.info("--- Highlights Scouting (Stage 1: Candidates) ---")
             longlist_candidates = []
 
-            scout_chunks = [
-                transcript_for_json[i : i + c_size]
-                for i in range(0, len(transcript_for_json), c_size)
-            ]
+            overlap_chars = min(1200, max(0, c_size // 5))
+            scout_chunks = chunk_transcript_lines(
+                transcript_lines, max_chars=c_size, overlap_chars=overlap_chars
+            )
 
             for i, chunk in enumerate(scout_chunks):
                 logger.info(f"Scout Chunk {i + 1}/{len(scout_chunks)}...")
@@ -284,10 +327,13 @@ class SermonSummarizer:
         # 3. Highlights Selection (Stage 2: Curation)
         logger.info("--- Highlights Selection (Stage 2: Curation) ---")
         try:
+            stage2_candidates = _select_balanced_candidates(
+                longlist_candidates, limit=25
+            )
             reduce_user_msg = JSON_HIGHLIGHT_REDUCE_USER_PROMPT.format(
                 summary=full_sum,
                 candidates=json.dumps(
-                    {"highlights": longlist_candidates[:25]},
+                    {"highlights": stage2_candidates},
                     indent=2,
                     ensure_ascii=False,
                 ),

@@ -27,7 +27,7 @@ llm_titles: true
 build_spans: true
 spans_script: "build_highlight_spans.py"
 span_min: 15
-span_max: 25
+span_max: 45
 title_min: 3
 title_max: 6
 end_boundary: "end"

@@ -14,7 +14,7 @@ from typing import Optional
 import srt
 from core.time_utils import parse_time_to_seconds, seconds_to_hms, seconds_to_hms_ms, hms_to_seconds
 from core.llm_client import UnifiedLLM, clean_thinking
-from core.artifacts import save_json
+from core.artifacts import generate_review_preview_html, save_json
 from core.prompts import (
     GEMINI_BATCH_SYSTEM_PROMPT,
     GEMINI_BATCH_USER_TEMPLATE,
@@ -104,6 +104,38 @@ PROMPT_PICK_END = OLLAMA_PROMPT_PICK_END
 
 
 # ====================== Helper Functions ======================
+
+
+_LLM_TIMESTAMP_RE = re.compile(
+    r"(\d{1,2}:\d{2}:\d{2}(?:\.\d+)?|\d{1,2}:\d{2}(?:\.\d+)?)"
+)
+_ABBREV_OR_ORDINAL_RE = re.compile(
+    r"(?:\b(?:z\.B|ca|Dr|St|Nr|vgl|bzw|u\.a|usw|d\.h|evtl|ggf|inkl|zzgl|Prof|Mio|Mrd)|\b\d+)\.\s*$",
+    re.IGNORECASE,
+)
+
+
+def extract_timestamp_from_llm_response(raw_text: str) -> Optional[float]:
+    """Extract HH:MM:SS(.mmm) or MM:SS(.mmm) even when wrapped in brackets or prose."""
+    if not raw_text:
+        return None
+    match = _LLM_TIMESTAMP_RE.search(str(raw_text))
+    if not match:
+        return None
+    parsed = parse_time_to_seconds(match.group(1))
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _ends_with_real_sentence(text: str) -> bool:
+    """Return True only when text terminates with genuine sentence-ending punctuation."""
+    stripped = str(text or "").strip().rstrip("\"'»«)]")
+    if not stripped or stripped[-1] not in ".!?":
+        return False
+    if stripped[-1] == "." and _ABBREV_OR_ORDINAL_RE.search(stripped):
+        return False
+    return True
 
 
 def load_srt(path):
@@ -775,13 +807,14 @@ def main():
             except SpanValidationError:
                 pass
 
-        # A.0 ACOUSTIC START SNAP (only when WhisperX words are available)
+        # A.0 ACOUSTIC START SNAP & FILLER TRIMMING (only when WhisperX words are available)
         if words:
             start_s = processor.snap_start_to_sentence_begin(words, start_s)
+            start_s = processor.trim_leading_fillers(words, start_s)
 
-        # A. SMART CUT
-        end_s = start_s + 20
-        if llm and not llm.is_gemini:
+        # A. SMART CUT (Narrative Arc End Detection for all LLM providers)
+        end_s: Optional[float] = None
+        if llm:
             ctx_timed = collect_context_timed(subs, start_s, args.target_max + 10)
             end_resp = llm.chat(
                 "Cutter",
@@ -789,30 +822,47 @@ def main():
                     min_s=args.target_min, max_s=args.target_max, context=ctx_timed
                 ),
                 temp=0.1,
-                max_tokens=15,
+                max_tokens=20,
             )
-            try:
-                parsed_end = parse_time_to_seconds(end_resp.strip())
-                if parsed_end > start_s:
-                    end_s = parsed_end
-            except:
-                pass
-        else:
-            for s in subs:
-                if s.end.total_seconds() > start_s + args.target_min:
-                    if re.search(r"[.!?]", s.content):
-                        end_s = s.end.total_seconds()
-                        break
+            parsed_end = extract_timestamp_from_llm_response(end_resp)
+            if parsed_end is not None and parsed_end > start_s:
+                end_s = parsed_end
 
-        # A.2 ACOUSTIC PAUSE SNAP (only when WhisperX words are available)
+        if end_s is None:
+            if words:
+                end_s = processor.find_prosodic_smart_end(
+                    words,
+                    start_s,
+                    min_dur=args.target_min,
+                    max_dur=args.target_max,
+                )
+            else:
+                for s in subs:
+                    s_end = s.end.total_seconds()
+                    if s_end > start_s + args.target_max:
+                        break
+                    if s_end >= start_s + args.target_min and _ends_with_real_sentence(s.content):
+                        end_s = s_end
+                        break
+            if end_s is None:
+                end_s = start_s + min(args.target_max, max(args.target_min, 30.0))
+
+        # A.2 PAUSE-SAFE CLAMPING & ACOUSTIC PAUSE SNAP
+        end_s = clamp_end_to_max(start_s, end_s, args.target_max, media_duration)
         if words:
-            end_s = processor.snap_end_to_speech_pause(
-                words,
-                chosen_end=end_s,
-                start_sec=start_s,
-                min_duration=args.target_min,
-                max_duration=args.target_max,
+            effective_max_dur = (
+                min(args.target_max, media_duration - start_s)
+                if media_duration is not None
+                else args.target_max
             )
+            if effective_max_dur >= args.target_min:
+                end_s = processor.snap_end_to_speech_pause(
+                    words,
+                    chosen_end=end_s,
+                    start_sec=start_s,
+                    min_duration=args.target_min,
+                    max_duration=effective_max_dur,
+                )
 
         # A.3 FINAL VALIDATION: clamp over-long ends, reject impossible or overlapping spans.
         try:
@@ -891,6 +941,9 @@ def main():
         pathlib.Path(args.out_json).write_text(
             json.dumps(spans, indent=2, ensure_ascii=False), encoding="utf-8"
         )
+    preview_file = out_md_path.parent / "preview.html"
+    generate_review_preview_html(spans, preview_file)
+    print(f"🖼️  Review-Preview gespeichert in: {preview_file.name}")
     if checkpoint_path.exists():
         checkpoint_path.unlink()
     print("Fertig.")

@@ -357,6 +357,7 @@ class UnifiedLLM:
         temp: float = 0.1,
         json_mode: bool = False,
         max_tokens: Optional[int] = None,
+        json_schema: Optional[Dict[str, Any]] = None,
     ) -> str:
         provider = provider.lower()
         if provider == "gemini-api":
@@ -374,6 +375,8 @@ class UnifiedLLM:
                 }
                 if json_mode:
                     config_kwargs["response_mime_type"] = "application/json"
+                    if json_schema is not None:
+                        config_kwargs["response_schema"] = json_schema
                 res = self._call_with_retry(
                     lambda: client.models.generate_content(
                         model=model,
@@ -399,6 +402,14 @@ class UnifiedLLM:
                     if provider == "openrouter":
                         if self._openrouter_json_mode_supported() is True:
                             kwargs["response_format"] = {"type": "json_object"}
+                    elif json_schema is not None:
+                        kwargs["response_format"] = {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "structured_output",
+                                "schema": json_schema,
+                            },
+                        }
                     else:
                         kwargs["response_format"] = {"type": "json_object"}
                 if max_tokens:
@@ -410,12 +421,18 @@ class UnifiedLLM:
             except Exception as e:
                 if (
                     json_mode
-                    and provider == "openrouter"
                     and "response_format" in kwargs
                     and _is_unsupported_response_format_error(e)
                 ):
                     retry_kwargs = dict(kwargs)
-                    retry_kwargs.pop("response_format", None)
+                    if (
+                        provider != "openrouter"
+                        and isinstance(kwargs.get("response_format"), dict)
+                        and kwargs["response_format"].get("type") == "json_schema"
+                    ):
+                        retry_kwargs["response_format"] = {"type": "json_object"}
+                    else:
+                        retry_kwargs.pop("response_format", None)
                     try:
                         res = self._call_with_retry(
                             lambda: client.chat.completions.create(**retry_kwargs)
@@ -446,7 +463,7 @@ class UnifiedLLM:
                     "keep_alive": keep_alive,
                 }
                 if json_mode:
-                    kwargs["format"] = "json"
+                    kwargs["format"] = json_schema if json_schema is not None else "json"
                 resp = self._call_with_retry(lambda: client.chat(**kwargs))
                 return clean_thinking(resp["message"]["content"])
             except Exception as e:
@@ -500,12 +517,14 @@ class UnifiedLLM:
         sys_p: str,
         user_p: str,
         temp: float = 0.2,
+        json_schema: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         primary = self.provider
         try:
-            text = self._chat_with_provider(
-                primary, sys_p, user_p, temp=temp, json_mode=True
-            )
+            call_kwargs: Dict[str, Any] = {"temp": temp, "json_mode": True}
+            if json_schema is not None:
+                call_kwargs["json_schema"] = json_schema
+            text = self._chat_with_provider(primary, sys_p, user_p, **call_kwargs)
         except Exception as e:
             print(f"❌ Provider {primary} nicht verfügbar: {e}")
             text = ""
@@ -522,12 +541,14 @@ class UnifiedLLM:
                     f"⚠️ Switching to cloud fallback provider: {self.fallback_provider}"
                 )
             try:
+                fb_kwargs: Dict[str, Any] = {"temp": temp, "json_mode": True}
+                if json_schema is not None:
+                    fb_kwargs["json_schema"] = json_schema
                 text = self._chat_with_provider(
                     self.fallback_provider,
                     sys_p,
                     user_p,
-                    temp=temp,
-                    json_mode=True,
+                    **fb_kwargs,
                 )
             except Exception as e:
                 print(

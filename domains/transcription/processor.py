@@ -4,9 +4,143 @@
 import json
 from datetime import timedelta
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional, Tuple
 import srt
 from loguru import logger
+
+
+def detect_sermon_window(
+    items_all,
+    min_minutes: float = 10.0,
+    bin_sec: float = 60.0,
+    min_words_per_bin: int = 45,
+    max_gap_bins: int = 1,
+) -> Optional[Tuple[float, float]]:
+    """Detect the main continuous sermon speech block in a full-service transcript.
+
+    Uses per-minute word density to separate continuous preaching from worship
+    songs, silence gaps, and short announcements. Returns (start_sec, end_sec)
+    aligned to subtitle boundaries, or None if no qualifying block is found.
+    """
+    if not items_all:
+        return None
+
+    total_end = float(items_all[-1][0].end.total_seconds())
+    if total_end <= 0:
+        return None
+
+    num_bins = int(total_end // bin_sec) + 1
+    word_counts = [0] * num_bins
+    for it, txt in items_all:
+        mid = (it.start.total_seconds() + it.end.total_seconds()) / 2.0
+        b = min(num_bins - 1, max(0, int(mid // bin_sec)))
+        word_counts[b] += len(str(txt).split())
+
+    active = [count >= min_words_per_bin for count in word_counts]
+
+    # Bridge brief pauses (e.g., scripture lookup or prayer) up to max_gap_bins.
+    bridged = list(active)
+    i = 0
+    while i < num_bins:
+        if not bridged[i]:
+            j = i
+            while j < num_bins and not bridged[j]:
+                j += 1
+            if i > 0 and j < num_bins and (j - i) <= max_gap_bins:
+                for k in range(i, j):
+                    bridged[k] = True
+            i = j
+        else:
+            i += 1
+
+    best_span: Optional[Tuple[int, int]] = None
+    best_len = 0
+    start_idx: Optional[int] = None
+    for idx, is_speech in enumerate(bridged):
+        if is_speech and start_idx is None:
+            start_idx = idx
+        elif not is_speech and start_idx is not None:
+            length = idx - start_idx
+            if length > best_len:
+                best_len = length
+                best_span = (start_idx, idx)
+            start_idx = None
+    if start_idx is not None:
+        length = num_bins - start_idx
+        if length > best_len:
+            best_len = length
+            best_span = (start_idx, num_bins)
+
+    if best_span is None:
+        return None
+
+    raw_start = best_span[0] * bin_sec
+    raw_end = min(total_end, best_span[1] * bin_sec)
+    if (raw_end - raw_start) < (min_minutes * 60.0):
+        return None
+
+    # Snap to actual subtitle boundaries inside the detected block.
+    matching = [
+        it
+        for it, _txt in items_all
+        if it.end.total_seconds() > raw_start and it.start.total_seconds() < raw_end
+    ]
+    if not matching:
+        return None
+    return (
+        float(matching[0].start.total_seconds()),
+        float(matching[-1].end.total_seconds()),
+    )
+
+
+def chunk_transcript_lines(
+    lines: List[str], max_chars: int, overlap_chars: int = 0
+) -> List[str]:
+    """Split transcript lines into chunks without cutting mid-line or mid-timestamp.
+
+    When overlap_chars > 0, trailing lines from the previous chunk are carried
+    over so narrative arcs straddling chunk boundaries stay intact.
+    """
+    clean_lines = [line for line in lines if line]
+    if not clean_lines:
+        return []
+    if max_chars <= 0:
+        return ["\n".join(clean_lines)]
+
+    chunks: List[str] = []
+    current: List[str] = []
+    current_len = 0
+
+    for line in clean_lines:
+        line_len = len(line) + (1 if current else 0)
+        if current and (current_len + line_len) > max_chars:
+            chunks.append("\n".join(current))
+            if overlap_chars > 0:
+                overlap: List[str] = []
+                overlap_len = 0
+                # Carry over trailing lines up to overlap_chars, keeping strictly
+                # fewer than all lines so chunking always makes forward progress.
+                for prev_line in reversed(current[1:]):
+                    add_len = len(prev_line) + (1 if overlap else 0)
+                    if overlap and (overlap_len + add_len) > overlap_chars:
+                        break
+                    if (overlap_len + add_len) + len(line) + 1 > max_chars:
+                        break
+                    overlap.append(prev_line)
+                    overlap_len += add_len
+                overlap.reverse()
+                current = overlap
+                current_len = overlap_len
+            else:
+                current = []
+                current_len = 0
+
+        current.append(line)
+        current_len += len(line) + (1 if len(current) > 1 else 0)
+
+    if current:
+        chunks.append("\n".join(current))
+    return chunks
 
 
 def filter_sermon_items(items, start_sec: float, end_sec: float):
@@ -375,7 +509,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             return chosen_end
 
         candidates.sort(key=lambda item: item[0], reverse=True)
-        return candidates[0][1] + 0.15
+        return min(candidates[0][1] + 0.15, effective_max)
 
     def snap_start_to_sentence_begin(
         self,
@@ -451,3 +585,113 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         candidates.sort(key=lambda item: item[0], reverse=True)
         best_start = candidates[0][1]
         return max(0.0, best_start - 0.10)
+
+    def trim_leading_fillers(
+        self,
+        words: List[dict],
+        start_sec: float,
+        max_shift_sec: float = 2.5,
+    ) -> float:
+        """Advance clip start past spoken German filler words (e.g. 'Und', 'Ähm', 'Also')."""
+        if not words:
+            return start_sec
+
+        fillers = {
+            "und",
+            "aber",
+            "denn",
+            "also",
+            "äh",
+            "ähm",
+            "ehm",
+            "ja",
+            "so",
+            "nun",
+            "okay",
+            "ok",
+            "genau",
+            "halt",
+        }
+        sorted_words = sorted(words, key=lambda w: float(w.get("start", 0.0) or 0.0))
+        limit = start_sec + max_shift_sec
+
+        skipped_any = False
+        for w in sorted_words:
+            try:
+                w_start = float(w["start"])
+                w_end = float(w["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            if w_end <= start_sec:
+                continue
+            if w_start > limit:
+                break
+
+            clean_word = str(w.get("word", "")).strip().strip(",.;:!?\"'»«()").lower()
+            if not clean_word:
+                continue
+
+            if clean_word in fillers:
+                skipped_any = True
+                continue
+
+            if skipped_any:
+                return max(start_sec, w_start - 0.05)
+            return start_sec
+
+        return start_sec
+
+    def correct_clip_words(
+        self,
+        words: List[dict],
+        llm: Any,
+        glossary: Optional[List[str]] = None,
+    ) -> List[dict]:
+        """Run a 1:1 token-count-locked LLM spell check for biblical/theological terms.
+
+        Preserves every word timestamp intact; returns the original list unchanged
+        if the LLM fails or changes the token count.
+        """
+        if not words or llm is None:
+            return words
+
+        originals = [str(w.get("word", "")).strip() for w in words]
+        glossary_hint = (
+            f"Bekannte Begriffe/Namen: {', '.join(glossary)}\n"
+            if glossary
+            else ""
+        )
+        sys_p = (
+            "Du bist Lektor für deutsche Predigt-Untertitel. "
+            "Korrigiere ausschließlich offensichtliche Transkriptionsfehler bei "
+            "biblischen Namen, Bibelbüchern und Eigennamen. "
+            "Antworte strikt als JSON-Objekt {\"words\": [...]} mit EXAKT derselben Wortanzahl."
+        )
+        user_p = (
+            f"{glossary_hint}"
+            f"Korrigiere diese {len(originals)} Wörter (EXAKT {len(originals)} Einträge zurückgeben):\n"
+            f"{json.dumps({'words': originals}, ensure_ascii=False)}"
+        )
+
+        try:
+            raw = llm.chat_json(sys_p, user_p, temp=0.0)
+            if not raw:
+                return words
+            parsed = json.loads(raw)
+            corrected = parsed.get("words") if isinstance(parsed, dict) else parsed
+            if not isinstance(corrected, list) or len(corrected) != len(words):
+                logger.warning(
+                    "Spell-Correction verworfen: Wortanzahl stimmt nicht exakt überein."
+                )
+                return words
+            updated = []
+            for w, new_text in zip(words, corrected):
+                item = w.copy()
+                cleaned = str(new_text).strip()
+                item["word"] = cleaned if cleaned else w.get("word", "")
+                updated.append(item)
+            return updated
+        except Exception as exc:
+            logger.warning(f"Spell-Correction übersprungen: {exc}")
+            return words

@@ -41,7 +41,11 @@ from core.prompts import (
     GEMINI_PROMPT_MERGE,
 )
 from core.time_utils import parse_time_to_seconds, seconds_to_hms_ms
-from domains.transcription.processor import filter_sermon_items
+from domains.transcription.processor import (
+    chunk_transcript_lines,
+    detect_sermon_window,
+    filter_sermon_items,
+)
 
 
 _SERMON_TIME_RE = re.compile(r"\d+(?:\.\d+)?(?::\d+(?:\.\d+)?){0,2}")
@@ -241,6 +245,45 @@ def _map_model_to_provider_field(conf, provider, model):
     conf["llm_model"] = model
 
 
+def fix_srt_spelling(items, llm, batch_size: int = 30):
+    """Apply a 1:1 line-locked LLM spell-correction pass for theological terms."""
+    if not items or llm is None:
+        return items
+
+    corrected_items = []
+    sys_p = (
+        "Du bist Lektor für deutsche Predigt-Transkripte. "
+        "Korrigiere ausschließlich Transkriptionsfehler (z.B. biblische Namen, Bibelbücher, Eigennamen). "
+        "Antworte strikt als JSON-Objekt {\"lines\": [...]} mit EXAKT derselben Zeilenanzahl."
+    )
+    for idx in range(0, len(items), batch_size):
+        batch = items[idx : idx + batch_size]
+        texts = [txt for _it, txt in batch]
+        user_p = (
+            f"Korrigiere diese {len(texts)} Zeilen (EXAKT {len(texts)} Einträge):\n"
+            f"{json.dumps({'lines': texts}, ensure_ascii=False)}"
+        )
+        try:
+            raw = llm.chat_json(sys_p, user_p, temp=0.0)
+            parsed = json.loads(raw) if raw else {}
+            lines = parsed.get("lines") if isinstance(parsed, dict) else parsed
+            if isinstance(lines, list) and len(lines) == len(batch):
+                for (it, old_txt), new_txt in zip(batch, lines):
+                    cleaned = str(new_txt).strip() or old_txt
+                    new_sub = srt.Subtitle(
+                        index=it.index,
+                        start=it.start,
+                        end=it.end,
+                        content=cleaned,
+                    )
+                    corrected_items.append((new_sub, cleaned))
+                continue
+        except Exception as exc:
+            logger.warning(f"SRT Spell-Correction Batch übersprungen: {exc}")
+        corrected_items.extend(batch)
+    return corrected_items
+
+
 def run(args):
     if (
         not isinstance(args.max_highlights, int)
@@ -304,6 +347,23 @@ def run(args):
     t0 = items_all[0][0].start.total_seconds()
     t1 = items_all[-1][0].end.total_seconds()
 
+    if (
+        getattr(args, "auto_sermon", False)
+        and not args.sermon_start
+        and not args.sermon_end
+    ):
+        min_mins = getattr(args, "min_sermon_minutes", None) or 10
+        detected = detect_sermon_window(items_all, min_minutes=float(min_mins))
+        if detected is not None:
+            t0, t1 = detected
+            logger.info(
+                f"🎯 Auto-Sermon erkannt: {seconds_to_hms_ms(t0)} -> {seconds_to_hms_ms(t1)}"
+            )
+        else:
+            logger.warning(
+                "Auto-Sermon konnte kein Predigt-Fenster eingrenzen; nutze gesamtes Transkript."
+            )
+
     if args.sermon_start:
         t0 = _parse_sermon_boundary(args.sermon_start, "sermon_start")
     if args.sermon_end:
@@ -318,6 +378,10 @@ def run(args):
     if not items:
         raise ValueError("Keine Untertitel im angegebenen Predigt-Fenster.")
 
+    if getattr(args, "fix_spelling", False):
+        logger.info("✍️  Starte Spell-Correction für Predigt-SRT...")
+        items = fix_srt_spelling(items, llm)
+
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -330,26 +394,24 @@ def run(args):
         )
         logger.info(f"Predigt-SRT exportiert: {export_path}")
 
-    transcript = "\n".join(
-        [
-            f"[{seconds_to_hms_ms(it.start.total_seconds())}] {txt}"
-            for it, txt in items
-        ]
-    )
+    transcript_lines = [
+        f"[{seconds_to_hms_ms(it.start.total_seconds())}] {txt}"
+        for it, txt in items
+    ]
+    transcript = "\n".join(transcript_lines)
     (out_dir / "transcript_predigt.txt").write_text(transcript, encoding="utf-8")
 
     force_rebuild = bool(getattr(args, "force", False))
 
-    # 5. Summary (mit Checkpoint-Resume)
+    # 5. Summary (mit Checkpoint-Resume, zeilensauberes Chunking)
     summary_path = out_dir / "summary.md"
     if not force_rebuild and summary_path.exists() and summary_path.stat().st_size > 0:
         full_sum = summary_path.read_text(encoding="utf-8")
         logger.info("--- Summary aus Checkpoint geladen (summary.md) ---")
     else:
-        chunks = [
-            transcript[i : i + c_size]
-            for i in range(0, len(transcript), c_size)
-        ]
+        chunks = chunk_transcript_lines(
+            transcript_lines, max_chars=c_size, overlap_chars=0
+        )
         parts = []
         logger.info(f"--- Summary ({len(chunks)} Chunks, c_size={c_size}) ---")
         for chunk in chunks:
@@ -371,7 +433,7 @@ def run(args):
             )
         summary_path.write_text(full_sum, encoding="utf-8")
 
-    # 6. Highlights scouting (mit Checkpoint-Resume)
+    # 6. Highlights scouting (mit Checkpoint-Resume & überlappendem Chunking)
     candidates = build_highlight_candidates(items)
     longlist_path = out_dir / "highlights_longlist.md"
     if (
@@ -392,20 +454,10 @@ def run(args):
         candidate_lines = [
             f"[{seconds_to_hms_ms(c['start'])}] {c['text']}" for c in candidates
         ]
-        hl_chunks = []
-        current_lines = []
-        current_len = 0
-
-        for candidate in candidate_lines:
-            if current_len + len(candidate) > c_size:
-                hl_chunks.append("\n".join(current_lines))
-                current_lines = []
-                current_len = 0
-            current_lines.append(candidate)
-            current_len += len(candidate)
-
-        if current_lines:
-            hl_chunks.append("\n".join(current_lines))
+        overlap_chars = min(1200, max(0, c_size // 5))
+        hl_chunks = chunk_transcript_lines(
+            candidate_lines, max_chars=c_size, overlap_chars=overlap_chars
+        )
 
         longlist = []
         for i, chunk in enumerate(hl_chunks):

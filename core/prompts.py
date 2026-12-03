@@ -181,21 +181,27 @@ Alter Text: "{description}"
 Deine NEUE Version (3-8 Wörter, mit Punkt oder Ausrufezeichen am Ende):
 """
 
-OLLAMA_PROMPT_PICK_END = """Finde das Satzende. Länge {min_s}-{max_s}s.
-Transkript: {context}
-Antworte NUR mit Zeitstempel (HH:MM:SS)."""
+OLLAMA_PROMPT_PICK_END = """Du bist Video-Editor für Predigt-Reels.
+Finde im Transkript den Zeitstempel, an dem der Gedanke, die Geschichte oder die Pointe vollständig und rund abgeschlossen ist (kein Abbruch mitten im Argument).
+Regeln:
+1. Der Clip soll zwischen {min_s} und {max_s} Sekunden lang sein.
+2. Wähle das natürliche Ende eines vollständigen Satzes (Punkt, Ausrufezeichen oder rhetorische Frage), nicht eine bloße Zwischenpause.
+3. Antworte AUSSCHLIESSLICH mit dem exakten Zeitstempel im Format HH:MM:SS (ohne Klammern, ohne Erklärung).
+Transkript:
+{context}"""
 
 GEMINI_BATCH_SYSTEM_PROMPT = """Du bist ein Experte für virale Video-Titel auf TikTok/Reels.
-Generiere für jeden Clip einen genialen "Visual Hook".
+Generiere für jeden Clip einen genialen "Visual Hook" im einheitlichen, modernen Stil.
 
 REGELN:
-1. Maximal 4-7 Wörter in perfektem, modernem Deutsch.
-2. STARTE NIE MIT "UND", "ABER", "DENN".
-3. Setze IMMER ein Satzzeichen ans Ende (! oder ? oder .).
-4. Provokant, emotional oder neugierig machend ("Open Loop").
+1. Maximal 3-8 Wörter in perfektem, modernem, alltagsnahem Deutsch.
+2. KEINE KIRCHENSPRACHE: Vermeide fromme Begriffe ("Gott", "Jesus", "Segen").
+3. STARTE NIE MIT "UND", "ABER", "DENN".
+4. Nutze direkte, starke Aussagen (keine Fragen). Setze IMMER ein Ausrufezeichen (!) oder einen Punkt (.) ans Ende.
+5. Provokant, emotional oder neugierig machend ("Open Loop").
 
 Antworte strikt im JSON-Format:
-[{"id": 1, "title": "...!"}, {"id": 2, "title": "...?"}, ...]
+[{"id": 1, "title": "...!"}, {"id": 2, "title": "...."}, ...]
 """
 
 GEMINI_BATCH_USER_TEMPLATE = """Hier sind die Clips.
