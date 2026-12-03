@@ -5,6 +5,8 @@ import json
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
+from loguru import logger
+
 
 class FaceTracker:
     """
@@ -13,13 +15,30 @@ class FaceTracker:
     """
 
     def __init__(self):
+        self.face_detector_model_path = "models/face_detector.task"
         self.face_model_path = "models/face_landmarker.task"
         self.pose_model_path = "models/pose_landmarker.task"
         self._check_models()
 
+    def _resolve_model_path(self, relative_path: str) -> Optional[Path]:
+        for candidate in (
+            Path(relative_path),
+            Path(__file__).resolve().parents[2] / relative_path,
+        ):
+            if candidate.exists() and candidate.stat().st_size > 0:
+                return candidate
+        return None
+
     def _check_models(self):
-        if not Path(self.face_model_path).exists() or not Path(self.pose_model_path).exists():
-            print("Warnung: Mediapipe Task-Modelle fehlen in models/. Tracking wird fehlschlagen.")
+        has_face = (
+            self._resolve_model_path(self.face_detector_model_path) is not None
+            or self._resolve_model_path(self.face_model_path) is not None
+        )
+        has_pose = self._resolve_model_path(self.pose_model_path) is not None
+        if not has_face or not has_pose:
+            logger.warning(
+                "Mediapipe Task-Modelle fehlen oder sind leer in models/. Tracking wird ggf. eingeschränkt."
+            )
 
     def _median(self, lst: List[float]) -> Optional[float]:
         if not lst:
@@ -46,132 +65,261 @@ class FaceTracker:
         video_path: Path,
         start_s: float,
         end_s: float,
-        sample_fps: float = 20.0,  # Erhöht für flüssigeres Tracking
+        sample_fps: float = 10.0,
         min_conf: float = 0.4,
     ) -> List[Tuple[float, float, float]]:
         """
-        Berechnet Gesichtszentren mit der robusten FaceDetection-Lösung.
-        Optimiert auf 20fps für weichere Bewegungen.
+        Berechnet Gesichtszentren mit der MediaPipe Tasks API (FaceDetector oder FaceLandmarker).
+        Nutzt sequentielles cap.grab() und VFR-sichere Millisekunden-Zeitstempel.
         """
-        try:
-            import cv2
-            import mediapipe as mp
-            import mediapipe.python.solutions.face_detection as mp_face
-        except ImportError:
+        detector_model = self._resolve_model_path(self.face_detector_model_path)
+        landmarker_model = self._resolve_model_path(self.face_model_path)
+        if detector_model is None and landmarker_model is None:
+            logger.warning(
+                "Kein gültiges MediaPipe Face-Modell (face_detector.task / face_landmarker.task) gefunden."
+            )
             return []
 
-        cap = cv2.VideoCapture(str(video_path))
-        if not cap.isOpened():
-            return []
-        
-        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-        W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        start_f = max(0, int(start_s * fps))
-        end_f = int(end_s * fps)
-        step = max(1, int(fps / max(0.1, sample_fps)))
-        
-        out = []
-        prev_gray = None
-        last_cx, last_cy = W / 2, H / 2
-
-        # Wir nutzen die robuste FaceDetection (Bounding Box) statt Landmarker (Mesh)
-        with mp_face.FaceDetection(
-            model_selection=1, min_detection_confidence=min_conf
-        ) as face_detection:
-            curr_f = start_f
-            cap.set(cv2.CAP_PROP_POS_FRAMES, curr_f)
-            
-            while curr_f <= end_f:
-                ok, frame = cap.read()
-                if not ok: break
-                
-                # Schnitt-Erkennung
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                is_cut = self._detect_camera_cut(prev_gray, gray)
-                prev_gray = gray
-                
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                res = face_detection.process(rgb_frame)
-                t_rel = curr_f / fps - start_s
-                
-                found = False
-                if res.detections:
-                    # Bestes Gesicht wählen (das größte/zentralste)
-                    best_score = -1
-                    best_center = None
-                    
-                    for detection in res.detections:
-                        bbox = detection.location_data.relative_bounding_box
-                        cx = (bbox.xmin + bbox.width / 2) * W
-                        cy = (bbox.ymin + bbox.height / 2) * H
-                        
-                        area = bbox.width * bbox.height
-                        dist_to_last = ((cx - last_cx)**2 + (cy - last_cy)**2)**0.5
-                        
-                        score = area * (1.0 / (1.0 + dist_to_last / W))
-                        if score > best_score:
-                            best_score = score
-                            best_center = (cx, cy)
-                    
-                    if best_center:
-                        last_cx, last_cy = best_center
-                        out.append((t_rel, last_cx, last_cy))
-                        found = True
-
-                if not found:
-                    if is_cut:
-                        last_cx, last_cy = W / 2, H / 2
-                    out.append((t_rel, last_cx, last_cy))
-                
-                next_f = curr_f + step
-                cap.set(cv2.CAP_PROP_POS_FRAMES, next_f)
-                curr_f = next_f
-                
-        cap.release()
-        return out
-
-    def compute_pose_head_centers(
-        self, video_path: Path, start_s: float, end_s: float, sample_fps: float = 12.0
-    ) -> List[Tuple[float, float, float]]:
         try:
             import cv2
             import mediapipe as mp
             from mediapipe.tasks import python
             from mediapipe.tasks.python import vision
-        except ImportError:
+        except ImportError as exc:
+            logger.warning(f"MediaPipe/OpenCV Import fehlgeschlagen: {exc}")
             return []
 
-        base_options = python.BaseOptions(model_asset_path=self.pose_model_path)
-        options = vision.PoseLandmarkerOptions(base_options=base_options, num_poses=1)
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            return []
+
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            if W <= 0 or H <= 0:
+                return []
+
+            step = max(1, int(round(fps / max(0.5, sample_fps))))
+            scale = min(1.0, 640.0 / float(W))
+            det_w = max(64, int(round(W * scale)))
+            det_h = max(64, int(round(H * scale)))
+
+            use_detector = detector_model is not None
+            if use_detector:
+                options = vision.FaceDetectorOptions(
+                    base_options=python.BaseOptions(
+                        model_asset_path=str(detector_model)
+                    ),
+                    running_mode=vision.RunningMode.VIDEO,
+                    min_detection_confidence=min_conf,
+                )
+                task_ctx = vision.FaceDetector.create_from_options(options)
+            else:
+                options = vision.FaceLandmarkerOptions(
+                    base_options=python.BaseOptions(
+                        model_asset_path=str(landmarker_model)
+                    ),
+                    running_mode=vision.RunningMode.VIDEO,
+                    num_faces=3,
+                    min_face_detection_confidence=min_conf,
+                    min_face_presence_confidence=min_conf,
+                )
+                task_ctx = vision.FaceLandmarker.create_from_options(options)
+
+            out: List[Tuple[float, float, float]] = []
+            prev_gray = None
+            last_cx, last_cy = W / 2.0, H / 2.0
+            last_ts_ms = -1
+            any_detected = False
+
+            if start_s > 0.0:
+                cap.set(cv2.CAP_PROP_POS_MSEC, start_s * 1000.0)
+
+            with task_ctx as task:
+                frame_idx = 0
+                while True:
+                    if frame_idx % step != 0:
+                        if not cap.grab():
+                            break
+                        frame_idx += 1
+                        continue
+
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+
+                    pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
+                    t_abs = (
+                        pos_msec / 1000.0
+                        if pos_msec > 0
+                        else (start_s + frame_idx / fps)
+                    )
+                    if t_abs > end_s:
+                        break
+                    t_rel = max(0.0, t_abs - start_s)
+
+                    small = (
+                        cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
+                        if scale < 1.0
+                        else frame
+                    )
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                    is_cut = self._detect_camera_cut(prev_gray, gray)
+                    prev_gray = gray
+
+                    ts_ms = max(last_ts_ms + 1, int(round(t_abs * 1000.0)))
+                    last_ts_ms = ts_ms
+                    mp_img = mp.Image(
+                        image_format=mp.ImageFormat.SRGB,
+                        data=cv2.cvtColor(small, cv2.COLOR_BGR2RGB),
+                    )
+                    res = task.detect_for_video(mp_img, ts_ms)
+
+                    best_score = -1.0
+                    best_center = None
+                    if use_detector and res.detections:
+                        for detection in res.detections:
+                            bbox = detection.bounding_box
+                            cx = (bbox.origin_x + bbox.width / 2.0) / scale
+                            cy = (bbox.origin_y + bbox.height / 2.0) / scale
+                            area = (bbox.width * bbox.height) / float(det_w * det_h)
+                            dist_to_last = (
+                                (cx - last_cx) ** 2 + (cy - last_cy) ** 2
+                            ) ** 0.5
+                            score = area / (1.0 + dist_to_last / W)
+                            if score > best_score:
+                                best_score = score
+                                best_center = (cx, cy)
+                    elif (not use_detector) and res.face_landmarks:
+                        for face_lms in res.face_landmarks:
+                            xs = [lm.x for lm in face_lms]
+                            ys = [lm.y for lm in face_lms]
+                            min_x, max_x = min(xs), max(xs)
+                            min_y, max_y = min(ys), max(ys)
+                            cx = ((min_x + max_x) / 2.0) * W
+                            cy = ((min_y + max_y) / 2.0) * H
+                            area = max(0.0, (max_x - min_x) * (max_y - min_y))
+                            dist_to_last = (
+                                (cx - last_cx) ** 2 + (cy - last_cy) ** 2
+                            ) ** 0.5
+                            score = area / (1.0 + dist_to_last / W)
+                            if score > best_score:
+                                best_score = score
+                                best_center = (cx, cy)
+
+                    if best_center is not None:
+                        last_cx, last_cy = best_center
+                        any_detected = True
+                    elif is_cut:
+                        last_cx, last_cy = W / 2.0, H / 2.0
+
+                    out.append((t_rel, last_cx, last_cy))
+                    frame_idx += 1
+
+            return out if any_detected else []
+        finally:
+            cap.release()
+
+    def compute_pose_head_centers(
+        self, video_path: Path, start_s: float, end_s: float, sample_fps: float = 12.0
+    ) -> List[Tuple[float, float, float]]:
+        pose_model = self._resolve_model_path(self.pose_model_path)
+        if pose_model is None:
+            logger.warning(f"PoseLandmarker-Modell nicht gefunden: {self.pose_model_path}")
+            return []
+
+        try:
+            import cv2
+            import mediapipe as mp
+            from mediapipe.tasks import python
+            from mediapipe.tasks.python import vision
+        except ImportError as exc:
+            logger.warning(f"MediaPipe/OpenCV Import fehlgeschlagen: {exc}")
+            return []
+
+        base_options = python.BaseOptions(model_asset_path=str(pose_model))
+        options = vision.PoseLandmarkerOptions(
+            base_options=base_options,
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=1,
+        )
 
         cap = cv2.VideoCapture(str(video_path))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-        W, H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        
-        out = []
-        with vision.PoseLandmarker.create_from_options(options) as landmarker:
-            curr_f = max(0, int(start_s * fps))
-            end_f = int(end_s * fps)
-            step = max(1, int(fps / sample_fps))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, curr_f)
-            
-            while curr_f <= end_f:
-                ok, frame = cap.read()
-                if not ok: break
-                
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                res = landmarker.detect(mp_image)
-                if res.pose_landmarks:
-                    lm = res.pose_landmarks[0]
-                    idxs_head = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-                    pts = [(lm[i].x * W, lm[i].y * H) for i in idxs_head if lm[i].presence > 0.5]
-                    if pts:
-                        out.append((curr_f / fps - start_s, sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)))
-                
-                curr_f += step
-                cap.set(cv2.CAP_PROP_POS_FRAMES, curr_f)
-        cap.release()
-        return out
+        if not cap.isOpened():
+            return []
+
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            if W <= 0 or H <= 0:
+                return []
+
+            step = max(1, int(round(fps / max(0.5, sample_fps))))
+            scale = min(1.0, 640.0 / float(W))
+            det_w = max(64, int(round(W * scale)))
+            det_h = max(64, int(round(H * scale)))
+
+            out: List[Tuple[float, float, float]] = []
+            last_ts_ms = -1
+            if start_s > 0.0:
+                cap.set(cv2.CAP_PROP_POS_MSEC, start_s * 1000.0)
+
+            with vision.PoseLandmarker.create_from_options(options) as landmarker:
+                frame_idx = 0
+                while True:
+                    if frame_idx % step != 0:
+                        if not cap.grab():
+                            break
+                        frame_idx += 1
+                        continue
+
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+
+                    pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
+                    t_abs = (
+                        pos_msec / 1000.0
+                        if pos_msec > 0
+                        else (start_s + frame_idx / fps)
+                    )
+                    if t_abs > end_s:
+                        break
+
+                    small = (
+                        cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
+                        if scale < 1.0
+                        else frame
+                    )
+                    ts_ms = max(last_ts_ms + 1, int(round(t_abs * 1000.0)))
+                    last_ts_ms = ts_ms
+                    mp_image = mp.Image(
+                        image_format=mp.ImageFormat.SRGB,
+                        data=cv2.cvtColor(small, cv2.COLOR_BGR2RGB),
+                    )
+                    res = landmarker.detect_for_video(mp_image, ts_ms)
+                    if res.pose_landmarks:
+                        lm = res.pose_landmarks[0]
+                        idxs_head = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+                        pts = [
+                            (lm[i].x * W, lm[i].y * H)
+                            for i in idxs_head
+                            if lm[i].presence > 0.5
+                        ]
+                        if pts:
+                            out.append(
+                                (
+                                    max(0.0, t_abs - start_s),
+                                    sum(p[0] for p in pts) / len(pts),
+                                    sum(p[1] for p in pts) / len(pts),
+                                )
+                            )
+                    frame_idx += 1
+            return out
+        finally:
+            cap.release()
 
     def robust_start_center(
         self,
@@ -200,8 +348,7 @@ class FaceTracker:
             )
             
         if not faces:
-            # Fallback auf 1080p Mitte (angepasst an Zielformat)
-            return (540, 960)
+            return None
             
         cx = self._median([p[1] for p in faces])
         cy = self._median([p[2] for p in faces])
