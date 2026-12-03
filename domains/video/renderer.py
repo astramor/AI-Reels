@@ -1,6 +1,9 @@
 # domains/video/renderer.py
 
+import json
+import math
 import os
+import re
 import shlex
 import subprocess
 import threading
@@ -79,12 +82,24 @@ def render_clip(job: RenderJob) -> Path:
 
         try:
             job.out_file.parent.mkdir(parents=True, exist_ok=True)
+            render_kwargs = dict(job.kwargs)
+            if (
+                render_kwargs.get("loudnorm", True)
+                and "measured_loudness" not in render_kwargs
+                and job.input_video.exists()
+            ):
+                measured = renderer.measure_clip_loudness(
+                    job.input_video, job.start_ts, job.duration
+                )
+                if measured:
+                    render_kwargs["measured_loudness"] = measured
+
             cmd = renderer.build_ffmpeg_cmd(
                 input_video=job.input_video,
                 start_ts=job.start_ts,
                 duration=job.duration,
                 out_file=tmp_out,
-                **job.kwargs
+                **render_kwargs
             )
 
             renderer.run_ffmpeg(cmd)
@@ -169,6 +184,70 @@ def run_batch_render(jobs: List[RenderJob], max_parallel: Optional[int] = None) 
 
 
 class FFmpegRenderer:
+    @staticmethod
+    def build_audio_filter_chain(
+        measured_loudness: Optional[Dict[str, str]] = None,
+    ) -> str:
+        """Build EBU R128 speech filter chain; uses linear two-pass when measured stats are available."""
+        if measured_loudness:
+            required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+            try:
+                vals = {k: float(measured_loudness[k]) for k in required}
+                if all(math.isfinite(v) for v in vals.values()):
+                    return (
+                        "highpass=f=80,"
+                        "afftdn=nf=-25,"
+                        "acompressor=threshold=-18dB:ratio=3:attack=15:release=150:makeup=2,"
+                        f"loudnorm=I=-14:TP=-1.0:LRA=9:"
+                        f"measured_I={vals['input_i']:.2f}:"
+                        f"measured_TP={vals['input_tp']:.2f}:"
+                        f"measured_LRA={vals['input_lra']:.2f}:"
+                        f"measured_thresh={vals['input_thresh']:.2f}:"
+                        f"offset={vals['target_offset']:.2f}:"
+                        "linear=true:dual_mono=true:print_format=summary"
+                    )
+            except (KeyError, TypeError, ValueError):
+                pass
+        return EBU_R128_AUDIO_FILTER_CHAIN
+
+    def measure_clip_loudness(
+        self, input_video: Path, start_ts: float, duration: float
+    ) -> Optional[Dict[str, str]]:
+        """Run FFmpeg loudnorm pass 1 (null output) and parse JSON loudness stats."""
+        measure_chain = (
+            "highpass=f=80,"
+            "afftdn=nf=-25,"
+            "acompressor=threshold=-18dB:ratio=3:attack=15:release=150:makeup=2,"
+            "loudnorm=I=-14:TP=-1.0:LRA=9:print_format=json"
+        )
+        cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "info",
+            "-ss",
+            self.seconds_to_hms(start_ts),
+            "-i",
+            str(input_video),
+            "-t",
+            f"{duration:.3f}",
+            "-vn",
+            "-af",
+            measure_chain,
+            "-f",
+            "null",
+            "-",
+        ]
+        try:
+            res = run_command(cmd, check=False, capture_output=True, timeout=60.0)
+            match = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr, flags=re.DOTALL)
+            if not match:
+                return None
+            return json.loads(match.group(0))
+        except Exception as exc:
+            logger.debug(f"Two-pass loudnorm measurement skipped: {exc}")
+            return None
+
     @staticmethod
     def seconds_to_hms(t: float) -> str:
         return seconds_to_hms_ms(t)
@@ -356,6 +435,7 @@ class FFmpegRenderer:
         music_file: Optional[Path] = None,
         music_volume: float = 0.15,
         blur_bg: bool = False,
+        measured_loudness: Optional[Dict[str, str]] = None,
     ) -> List[str]:
 
         # --- Settings aus der config.py beziehen ---
@@ -428,13 +508,14 @@ class FFmpegRenderer:
             st = max(0, duration - fade_sec)
             v_filters.append(f"fade=t=out:st={st:.3f}:d={fade_sec:.3f}")
 
-        # --- AUDIO FILTER CHAIN (EBU R128 / broadcast) ---
-        af_filters = [EBU_R128_AUDIO_FILTER_CHAIN] if loudnorm else []
+        # --- AUDIO FILTER CHAIN (EBU R128 / broadcast, two-pass linear when measured) ---
+        audio_chain = self.build_audio_filter_chain(measured_loudness)
+        af_filters = [audio_chain] if loudnorm else []
 
         if music_file:
             # Voice + Music mixing logic
             if loudnorm:
-                voice_chain = f"[0:a]{EBU_R128_AUDIO_FILTER_CHAIN}[voice_norm];"
+                voice_chain = f"[0:a]{audio_chain}[voice_norm];"
             else:
                 voice_chain = "[0:a]anull[voice_norm];"
 

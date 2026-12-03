@@ -48,6 +48,21 @@ class FaceTracker:
         mid = n // 2
         return (s[mid - 1] + s[mid]) / 2 if n % 2 == 0 else s[mid]
 
+    @staticmethod
+    def _mouth_aspect_ratio(face_lms) -> float:
+        """Compute normalized Mouth Aspect Ratio (MAR) from FaceLandmarker landmarks."""
+        if not face_lms or len(face_lms) <= 308:
+            return 0.0
+        upper = face_lms[13]
+        lower = face_lms[14]
+        left = face_lms[78]
+        right = face_lms[308]
+        horiz = ((right.x - left.x) ** 2 + (right.y - left.y) ** 2) ** 0.5
+        if horiz <= 1e-6:
+            return 0.0
+        vert = ((lower.x - upper.x) ** 2 + (lower.y - upper.y) ** 2) ** 0.5
+        return max(0.0, min(1.0, vert / horiz))
+
     def _detect_camera_cut(self, prev_frame, curr_frame, threshold: float = 30.0) -> bool:
         """
         Einfache Kameraschnitt-Erkennung über Histogramm-Differenz.
@@ -203,7 +218,8 @@ class FaceTracker:
                             dist_to_last = (
                                 (cx - last_cx) ** 2 + (cy - last_cy) ** 2
                             ) ** 0.5
-                            score = area / (1.0 + dist_to_last / W)
+                            mar = self._mouth_aspect_ratio(face_lms)
+                            score = (area * (1.0 + 3.0 * mar)) / (1.0 + dist_to_last / W)
                             if score > best_score:
                                 best_score = score
                                 best_center = (cx, cy)
@@ -368,70 +384,98 @@ class FaceTracker:
             new_track.append((t, cx, cy))
         return new_track
 
-    def smooth_track(
-        self, 
-        track: List[Tuple[float, float, float]], 
-        window_length: int = 51, 
-        polyorder: int = 2, 
-        deadzone_px: float = 80.0  # Erhöhte Deadzone: Ignoriert starkes Kopfwackeln
+    def _smooth_single_shot(
+        self,
+        shot: List[Tuple[float, float, float]],
+        window_length: int,
+        polyorder: int,
+        deadzone_px: float,
     ) -> List[Tuple[float, float, float]]:
-        """
-        Beruhigt Tracking-Daten durch einen Savitzky-Golay-Filter und einen 
-        'Cinematic Lazy Follow' mit Soft-Deadzone.
-        """
-        if not track:
+        if not shot:
             return []
-        
-        # 1. Savitzky-Golay Filter (Grundrauschen filtern)
+
         try:
             import numpy as np
             from scipy.signal import savgol_filter
-            
-            times = np.array([p[0] for p in track])
-            xs = np.array([p[1] for p in track])
-            ys = np.array([p[2] for p in track])
-            
-            if len(track) >= window_length:
+
+            times = np.array([p[0] for p in shot])
+            xs = np.array([p[1] for p in shot])
+            ys = np.array([p[2] for p in shot])
+
+            if len(shot) >= window_length:
                 xs = savgol_filter(xs, window_length, polyorder)
                 ys = savgol_filter(ys, window_length, polyorder)
-            elif len(track) > polyorder + 1:
-                w = len(track) if len(track) % 2 != 0 else len(track) - 1
+            elif len(shot) > polyorder + 1:
+                w = len(shot) if len(shot) % 2 != 0 else len(shot) - 1
                 if w > polyorder:
                     xs = savgol_filter(xs, w, polyorder)
                     ys = savgol_filter(ys, w, polyorder)
         except ImportError:
-            times = [p[0] for p in track]
-            xs = [p[1] for p in track]
-            ys = [p[2] for p in track]
-        
-        # 2. Cinematic Lazy Follow mit Soft Deadzone
-        smoothed_track = []
+            times = [p[0] for p in shot]
+            xs = [p[1] for p in shot]
+            ys = [p[2] for p in shot]
+
+        smoothed_shot = []
         if len(xs) > 0:
             cam_x, cam_y = xs[0], ys[0]
-            
-            # Extrem träger Faktor (zuvor 0.15). 0.03 macht Schwenks sehr langsam und majestätisch.
-            smoothing_factor = 0.03 
-            
+            smoothing_factor = 0.03
+
             for i in range(len(xs)):
                 t = times[i]
                 target_x, target_y = xs[i], ys[i]
-                
+
                 dx = target_x - cam_x
                 dy = target_y - cam_y
-                dist = (dx**2 + dy**2)**0.5
-                
-                # Die Kamera bewegt sich NUR, wenn die Person die Deadzone verlässt
+                dist = (dx**2 + dy**2) ** 0.5
+
                 if dist > deadzone_px:
-                    # Wir ziehen die Kamera nicht direkt ins Gesicht, 
-                    # sondern nur sanft an den Rand der erlaubten Zone
                     pull_x = target_x - (dx / dist) * deadzone_px
                     pull_y = target_y - (dy / dist) * deadzone_px
-                    
                     cam_x += (pull_x - cam_x) * smoothing_factor
                     cam_y += (pull_y - cam_y) * smoothing_factor
-                
-                smoothed_track.append((float(t), float(cam_x), float(cam_y)))
-                
+
+                smoothed_shot.append((float(t), float(cam_x), float(cam_y)))
+
+        return smoothed_shot
+
+    def smooth_track(
+        self,
+        track: List[Tuple[float, float, float]],
+        window_length: int = 51,
+        polyorder: int = 2,
+        deadzone_px: float = 80.0,
+        cut_jump_px: float = 280.0,
+    ) -> List[Tuple[float, float, float]]:
+        """
+        Beruhigt Tracking-Daten pro Kameraschnitt (Shot-aware Savitzky-Golay +
+        Cinematic Lazy Follow), sodass harte Kameraschnitte nicht verschmiert werden.
+        """
+        if not track:
+            return []
+
+        shots: List[List[Tuple[float, float, float]]] = [[track[0]]]
+        for pt in track[1:]:
+            prev = shots[-1][-1]
+            jump = ((pt[1] - prev[1]) ** 2 + (pt[2] - prev[2]) ** 2) ** 0.5
+            if cut_jump_px > 0 and jump >= cut_jump_px:
+                shots.append([pt])
+            else:
+                shots[-1].append(pt)
+
+        smoothed_track: List[Tuple[float, float, float]] = []
+        for shot_idx, shot in enumerate(shots):
+            smoothed_shot = self._smooth_single_shot(
+                shot, window_length, polyorder, deadzone_px
+            )
+            if not smoothed_shot:
+                continue
+            if shot_idx > 0 and smoothed_track:
+                prev_t, prev_x, prev_y = smoothed_track[-1]
+                cut_t = smoothed_shot[0][0]
+                if cut_t - prev_t > 0.02:
+                    smoothed_track.append((round(cut_t - 0.01, 3), prev_x, prev_y))
+            smoothed_track.extend(smoothed_shot)
+
         return smoothed_track
 
     def interpolate_track_to_fps(self, track: List[Tuple[float, float, float]], target_fps: float = 30.0) -> List[Tuple[float, float, float]]:
