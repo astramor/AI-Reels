@@ -34,18 +34,48 @@ DEFAULT_LLAMA_SERVER_BASE_URL = "http://127.0.0.1:8080/v1"
 def clean_thinking(text: str) -> str:
     if not text:
         return ""
-    text = re.sub(r"<think.*? response", "", text, flags=re.DOTALL)
-    text = re.sub(r"<think.*", "", text, flags=re.DOTALL)
+    text = re.sub(
+        r"<think\b[^>]*>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE
+    )
+    text = re.sub(r"<think\b[^>]*>.*", "", text, flags=re.DOTALL | re.IGNORECASE)
     return text.strip()
 
 
 def clean_json_text(text: str) -> str:
     if not text:
         return ""
-    text = text.strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s*```$", "", text)
-    return text.strip()
+    stripped = text.strip()
+    try:
+        json.loads(stripped)
+        return stripped
+    except json.JSONDecodeError:
+        pass
+
+    fence_match = re.search(
+        r"```(?:json)?\s*(.*?)\s*```", stripped, flags=re.DOTALL | re.IGNORECASE
+    )
+    if fence_match:
+        candidate = fence_match.group(1).strip()
+        try:
+            json.loads(candidate)
+            return candidate
+        except json.JSONDecodeError:
+            pass
+
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start_idx = stripped.find(open_ch)
+        end_idx = stripped.rfind(close_ch)
+        if start_idx != -1 and end_idx > start_idx:
+            candidate = stripped[start_idx : end_idx + 1].strip()
+            try:
+                json.loads(candidate)
+                return candidate
+            except json.JSONDecodeError:
+                pass
+
+    stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
+    stripped = re.sub(r"\s*```$", "", stripped)
+    return stripped.strip()
 
 
 def _is_unsupported_response_format_error(exc: Exception) -> bool:
@@ -54,6 +84,35 @@ def _is_unsupported_response_format_error(exc: Exception) -> bool:
     return "response_format" in message and any(
         token in message
         for token in ("unsupported", "not supported", "invalid parameter", "unknown parameter")
+    )
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Detect transient network, timeout, or rate-limit errors safe to retry."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if status_code in (429, 500, 502, 503, 504):
+        return True
+    message = str(exc).lower()
+    return any(
+        token in message
+        for token in (
+            "429",
+            "rate limit",
+            "too many requests",
+            "timeout",
+            "timed out",
+            "502",
+            "503",
+            "504",
+            "bad gateway",
+            "service unavailable",
+            "temporarily unavailable",
+            "connection reset",
+            "connection error",
+            "overloaded",
+        )
     )
 
 
@@ -166,9 +225,31 @@ class UnifiedLLM:
             self.config.get("ollama_host")
             or os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
         )
+        self.timeout = float(self.config.get("llm_timeout", 120.0))
+        self.max_retries = max(0, int(self.config.get("llm_max_retries", 2)))
+        self.retry_base_delay = max(
+            0.0, float(self.config.get("llm_retry_base_delay", 1.0))
+        )
 
         self._clients: Dict[str, Any] = {}
         self._models: Dict[str, str] = {}
+
+    def _call_with_retry(self, fn):
+        for attempt in range(self.max_retries + 1):
+            try:
+                return fn()
+            except Exception as exc:
+                if attempt >= self.max_retries or not _is_transient_error(exc):
+                    raise
+                delay = self.retry_base_delay * (2 ** attempt)
+                if delay > 0:
+                    time.sleep(delay)
+
+    def _create_openai_client(self, base_url: str, api_key: str) -> Any:
+        try:
+            return OpenAI(base_url=base_url, api_key=api_key, timeout=self.timeout)
+        except TypeError:
+            return OpenAI(base_url=base_url, api_key=api_key)
 
     @property
     def is_cloud_llm(self) -> bool:
@@ -186,7 +267,13 @@ class UnifiedLLM:
                 raise ImportError("Bitte `pip install google-genai` für Gemini-Support.")
             if not self.gemini_key:
                 raise ValueError("GEMINI_API_KEY fehlt.")
-            self._clients[provider] = genai.Client(api_key=self.gemini_key)
+            try:
+                http_options = types.HttpOptions(timeout=int(self.timeout * 1000))
+                self._clients[provider] = genai.Client(
+                    api_key=self.gemini_key, http_options=http_options
+                )
+            except Exception:
+                self._clients[provider] = genai.Client(api_key=self.gemini_key)
             self._models[provider] = _get_model_for_provider(self.config, provider)
         elif provider == "openrouter":
             if not OpenAI:
@@ -198,7 +285,7 @@ class UnifiedLLM:
                     "OPENROUTER_API_KEY, or openrouter_api_key/openrouter.api_key "
                     "in config.yaml)."
                 )
-            self._clients[provider] = OpenAI(
+            self._clients[provider] = self._create_openai_client(
                 base_url=self.openrouter_base_url,
                 api_key=key,
             )
@@ -212,7 +299,7 @@ class UnifiedLLM:
                     "OPENAI_API_KEY fehlt (set OPENAI_API_KEY or openai_api_key "
                     "in config.yaml)."
                 )
-            self._clients[provider] = OpenAI(
+            self._clients[provider] = self._create_openai_client(
                 base_url=self.openai_base_url,
                 api_key=key,
             )
@@ -221,7 +308,7 @@ class UnifiedLLM:
             if not OpenAI:
                 raise ImportError("Bitte `pip install openai` für llama-server-Support.")
             key = self.openai_key or "not-needed"
-            self._clients[provider] = OpenAI(
+            self._clients[provider] = self._create_openai_client(
                 base_url=self.llama_server_base_url,
                 api_key=key,
             )
@@ -229,7 +316,12 @@ class UnifiedLLM:
         elif provider == "ollama":
             if not OllamaClient:
                 raise ImportError("Bitte `pip install ollama` für Ollama-Support.")
-            self._clients[provider] = OllamaClient(host=self.ollama_host)
+            try:
+                self._clients[provider] = OllamaClient(
+                    host=self.ollama_host, timeout=self.timeout
+                )
+            except TypeError:
+                self._clients[provider] = OllamaClient(host=self.ollama_host)
             self._models[provider] = _get_model_for_provider(self.config, provider)
         else:
             raise ValueError(f"Unbekannter LLM-Provider: {provider}")
@@ -282,10 +374,12 @@ class UnifiedLLM:
                 }
                 if json_mode:
                     config_kwargs["response_mime_type"] = "application/json"
-                res = client.models.generate_content(
-                    model=model,
-                    contents=user_p,
-                    config=types.GenerateContentConfig(**config_kwargs),
+                res = self._call_with_retry(
+                    lambda: client.models.generate_content(
+                        model=model,
+                        contents=user_p,
+                        config=types.GenerateContentConfig(**config_kwargs),
+                    )
                 )
                 return clean_thinking(res.text)
             except Exception as e:
@@ -309,7 +403,9 @@ class UnifiedLLM:
                         kwargs["response_format"] = {"type": "json_object"}
                 if max_tokens:
                     kwargs["max_tokens"] = max_tokens
-                res = client.chat.completions.create(**kwargs)
+                res = self._call_with_retry(
+                    lambda: client.chat.completions.create(**kwargs)
+                )
                 return clean_thinking(res.choices[0].message.content)
             except Exception as e:
                 if (
@@ -321,7 +417,9 @@ class UnifiedLLM:
                     retry_kwargs = dict(kwargs)
                     retry_kwargs.pop("response_format", None)
                     try:
-                        res = client.chat.completions.create(**retry_kwargs)
+                        res = self._call_with_retry(
+                            lambda: client.chat.completions.create(**retry_kwargs)
+                        )
                         return clean_thinking(res.choices[0].message.content)
                     except Exception as retry_e:
                         print(
@@ -333,7 +431,9 @@ class UnifiedLLM:
                 return ""
         else:
             try:
-                options = {"temperature": temp, "num_ctx": 8192}
+                num_ctx = int(self.config.get("ollama_num_ctx", 16384))
+                keep_alive = str(self.config.get("ollama_keep_alive", "5m"))
+                options = {"temperature": temp, "num_ctx": num_ctx}
                 if max_tokens:
                     options["num_predict"] = max_tokens
                 kwargs = {
@@ -343,11 +443,11 @@ class UnifiedLLM:
                         {"role": "user", "content": user_p},
                     ],
                     "options": options,
-                    "keep_alive": "0",
+                    "keep_alive": keep_alive,
                 }
                 if json_mode:
                     kwargs["format"] = "json"
-                resp = client.chat(**kwargs)
+                resp = self._call_with_retry(lambda: client.chat(**kwargs))
                 return clean_thinking(resp["message"]["content"])
             except Exception as e:
                 print(f"❌ Ollama Error: {e}")

@@ -43,8 +43,8 @@ class HighlightPayload(BaseModel):
         sorted_hl = sorted(candidates, key=lambda x: x.start)
         filtered = []
         for hl in sorted_hl:
-            # Überschneidungs-Logik: Falls Startzeit des neuen Clips vor (Endzeit - 10s) des alten liegt
-            if filtered and hl.start < (filtered[-1].end - 10.0):
+            # Überschneidungs-Logik: Echte zeitliche Überschneidung verhindern
+            if filtered and hl.start < filtered[-1].end:
                 logger.warning(f"Überschneidung erkannt zwischen '{filtered[-1].title}' und '{hl.title}'.")
                 # Wir behalten den Clip mit der höheren Confidence
                 conf_new = hl.confidence or 0.0

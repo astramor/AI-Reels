@@ -14,7 +14,27 @@ from typing import Optional
 import srt
 from core.time_utils import parse_time_to_seconds, seconds_to_hms, seconds_to_hms_ms, hms_to_seconds
 from core.llm_client import UnifiedLLM, clean_thinking
-from core.span_contract import ClipSpan, SpanValidationError, clamp_end_to_max, validate_span
+from core.artifacts import save_json
+from core.prompts import (
+    GEMINI_BATCH_SYSTEM_PROMPT,
+    GEMINI_BATCH_USER_TEMPLATE,
+    GEMINI_PROMPT_CAPTION_FRIDAY,
+    GEMINI_PROMPT_CAPTION_MONDAY,
+    OLLAMA_PROMPT_CAPTION_FRIDAY,
+    OLLAMA_PROMPT_CAPTION_MONDAY,
+    OLLAMA_PROMPT_PICK_END,
+    OLLAMA_PROMPT_RETRY_LAZY,
+    OLLAMA_PROMPT_TABLOID_TRANSFORM,
+    SCORE_SYSTEM_PROMPT,
+    SCORE_USER_PROMPT,
+)
+from core.span_contract import (
+    ClipSpan,
+    SpanValidationError,
+    clamp_end_to_max,
+    ensure_no_finalized_overlap,
+    validate_span,
+)
 from domains.transcription.processor import SubtitleProcessor
 
 # ====================== CONFIG ======================
@@ -70,175 +90,12 @@ def apply_cli_model_overrides(config, args):
             config["model_explicit"] = True
     return config
 
-# ====================== 1. OLLAMA PROMPTS (Streng & Strukturiert) ======================
-
-OLLAMA_PROMPT_TABLOID_TRANSFORM = """
-AUFGABE: Du bist ein brillanter Social Media Redakteur. Finde für diesen Video-Clip den perfekten, aufmerksamkeitsstarken Titel (Visual Hook).
-
-REGELN:
-1. KLARE AUSSAGEN: Nutze direkte, starke Statements. Verboten sind Formulierungen wie "Was wäre, wenn..." oder "Wie ein...". 
-2. KEINE KIRCHENSPRACHE: Vermeide fromme Begriffe ("Gott", "Jesus", "Segen").
-3. SINNHAFTIGKEIT: Keine erzwungenen Reime oder unsinnigen Alliterationen! Der Satz muss logisch Sinn ergeben.
-4. GANZ NATÜRLICHES DEUTSCH: Nutze fließendes Deutsch.
-5. Maximal 3-8 Wörter.
-6. Setze am Ende IMMER ein Ausrufezeichen (!) oder einen Punkt (.). Setze NIEMALS ein Fragezeichen.
-
-BEISPIELE FÜR DEINEN VIBE:
-- "Vierte Klasse ist zu spät!"
-- "Körper schwindet, Geist bleibt stark!"
-- "Hauptsache gesund stimmt absolut nicht!"
-- "Warum manche Menschen unzerbrechlich sind."
-
-JETZT DU!
-Input Beschreibung: "{description}"
-Dein Titel (NUR DER TEXT, ZWINGEND AUF DEUTSCH):
-"""
-
-OLLAMA_PROMPT_RETRY_LAZY = """
-FEHLER: Der Titel war zu langweilig, eine Frage oder enthielt Kirchensprache.
-AUFGABE: Schreibe eine knackige AUSSAGE. Nutze alltagsnahes, modernes Deutsch. Keine Fragen!
-
-Alter Text: "{description}"
-Deine NEUE Version (3-8 Wörter, mit Punkt oder Ausrufezeichen am Ende):
-"""
-
-OLLAMA_PROMPT_PICK_END = """Finde das Satzende. Länge {min_s}-{max_s}s.
-Transkript: {context}
-Antworte NUR mit Zeitstempel (HH:MM:SS)."""
+# ====================== PROMPTS (zentral aus core/prompts.py) ======================
 
 # Provider-neutral aliases: these prompts are not Ollama-specific.
 PROMPT_TABLOID_TRANSFORM = OLLAMA_PROMPT_TABLOID_TRANSFORM
 PROMPT_RETRY_LAZY = OLLAMA_PROMPT_RETRY_LAZY
 PROMPT_PICK_END = OLLAMA_PROMPT_PICK_END
-
-OLLAMA_PROMPT_CAPTION_MONDAY = """
-Du bist Social Media Manager. Zielgruppe: Menschen, die im Alltag gestresst sind und viel zu tun haben.
-Schreibe einen authentischen Instagram-Post für MONTAGMORGEN.
-
-INPUT:
-- Transkript: "{context}"
-- Titel: "{title}"
-
-AUFGABE:
-1. **HEADLINE:** Emotionale, kreative Überschrift + Emoji. (WICHTIG: Nutze nicht immer Standard-Sätze wie "Ein neuer Anfang", sondern sei spezifisch zum Text!)
-2. **BODY:** Greife einen Gedanken aus dem Video auf und übertrage ihn auf den Start in die Arbeitswoche. 
-   -> WICHTIGSTE REGELN: 
-   - Achte auf PERFEKTE deutsche Grammatik. Keine erfundenen Wörter!
-   - DU-FORM: Sprich den Leser IMMER mit "Du" oder "Ihr" an. Nutze NIEMALS das förmliche "Sie".
-   - Starte NIEMALS mit Begrüßungen wie "Hey" oder "Hallo". Steig direkt mit dem ersten Satz ins Thema ein.
-3. **CHALLENGE:** Eine konkrete Mini-Aufgabe für heute.
-4. **FRAGE:** Eine offene Frage für die Kommentare.
-
-FORMAT (Strikt - Drucke KEINE eckigen Klammern aus!):
-HEADLINE: Deine Überschrift
-BODY: Dein Text + Challenge + Frage + Hashtags
-"""
-
-OLLAMA_PROMPT_CAPTION_FRIDAY = """
-Du bist Social Media Manager einer Kirchengemeinde. Schreibe einen Post für FREITAG, der Vorfreude aufs Wochenende macht und herzlich zum Gottesdienst einlädt.
-
-INPUT VIDEO:
-- Transkript: "{context}"
-
-INPUT SONNTAG:
-- Datum: {next_date}
-- Prediger: {next_preacher}
-- THEMA: "{next_topic}" (Kann leer sein!)
-- Specials: {next_specials}
-
-LOGIK & REGELN:
-1. SPRACHE: Perfektes, natürliches Deutsch! Immer in der "Du" oder "Ihr" Form.
-2. ROLLENKLÄRUNG: Du sprichst als das "Wir" der Gemeinde. Tu NIEMALS so, als wärst du selbst der Pastor!
-3. VERBOTEN: Nutze KEINE Floskeln wie "Hey liebe Gemeinde" oder "Hallo". Steig direkt mit dem Video-Gedanken ein!
-4. Nutze das Video als Brücke zur Gottesdienst-Einladung.
-5. ZEITLICHE LOGIK: Der Post erscheint Freitag, der Gottesdienst ist am Sonntag.
-
-FORMAT (Strikt - Halte dich EXAKT an diese Struktur, drucke KEINE eckigen Klammern aus!):
-HEADLINE: Deine Vorfreude-Überschrift
-BODY: Dein Text + Einladung
-
-📅 Wann: Das Datum und die Uhrzeit
-🗣️ Predigt: Der Prediger
-✨ Specials: Die Specials (Nur wenn welche vorhanden sind, sonst weglassen)
-
-[Hier 4-5 passende Hashtags]
-"""
-
-# ====================== 2. GEMINI PROMPTS (Kreativ & Fließend) ======================
-
-GEMINI_BATCH_SYSTEM_PROMPT = """Du bist ein Experte für virale Video-Titel auf TikTok/Reels.
-Generiere für jeden Clip einen genialen "Visual Hook".
-
-REGELN:
-1. Maximal 4-7 Wörter in perfektem, modernem Deutsch.
-2. STARTE NIE MIT "UND", "ABER", "DENN".
-3. Setze IMMER ein Satzzeichen ans Ende (! oder ? oder .).
-4. Provokant, emotional oder neugierig machend ("Open Loop").
-
-Antworte strikt im JSON-Format:
-[{"id": 1, "title": "...!"}, {"id": 2, "title": "...?"}, ...]
-"""
-
-GEMINI_BATCH_USER_TEMPLATE = """Hier sind die Clips.
---- CLIPS ---
-{clips_text}
-"""
-
-GEMINI_PROMPT_CAPTION_MONDAY = """
-Erstelle als erfahrener Copywriter einen inspirierenden, hochwertigen Instagram-Post für Montagmorgen. 
-Zielgruppe: Menschen im Berufsleben, die einen Impuls für die neue Woche brauchen.
-
-Basis ist dieses Video-Transkript: "{context}" (Titel des Clips: "{title}").
-
-VORGABEN FÜR DEN STIL:
-- Schreibe extrem flüssig und elegant. 
-- Steig sofort tief ins Thema ein (absolutes Verbot von Begrüßungen wie "Hey Leute", "Guten Morgen" etc. – das ist unprofessionell).
-- Schlage den Bogen vom Video-Thema zum Start in die Arbeitswoche.
-- Schließe mit einem praktischen Impuls (Mini-Challenge) und einer Frage für die Kommentare ab.
-
-GIB GENAU DIESES FORMAT AUS:
-HEADLINE: [Deine starke, kurze Headline mit einem Emoji]
-BODY: [Dein fließender Text, Challenge, Frage und 3-4 passende Hashtags]
-"""
-
-GEMINI_PROMPT_CAPTION_FRIDAY = """
-Verfasse einen herzlichen und stilvollen Instagram-Post für Freitagabend. Der Post soll die Follower zum Nachdenken anregen und sie fließend in eine Einladung zum kommenden Sonntags-Gottesdienst überleiten.
-
-Videogedanke als Aufhänger: "{context}"
-
-Fakten für Sonntag:
-- Datum & Zeit: {next_date}
-- Prediger: {next_preacher}
-- Thema: "{next_topic}" (Falls leer, fokussiere dich komplett auf den Videogedanken)
-- Specials: {next_specials}
-
-VORGABEN FÜR DEN STIL:
-- Keine abgedroschenen Begrüßungen ("Hallo Gemeinde"). Beginne direkt mit einer starken Aussage oder Frage, die sich auf das Video bezieht.
-- Sei warm, echt und einladend. 
-- Präsentiere die Fakten für den Sonntag am Ende sehr übersichtlich.
-
-GIB GENAU DIESES FORMAT AUS:
-HEADLINE: [Stimmungsvolle Headline]
-BODY: [Dein Text, die Einladung, die Fakten und Hashtags]
-"""
-
-SCORE_SYSTEM_PROMPT = """Du bist ein Social-Media-Redakteur für virale Reels.
-Bewerte Predigt-Highlight-Kandidaten mit drei Kriterien auf einer Skala von 1 bis 10:
-1. hook_strength: Sofortige Aufmerksamkeit und Neugier-Faktor in den ersten 3 Sekunden.
-2. standalone_clarity: Verständlichkeit ohne Vorwissen aus dem Rest der Predigt.
-3. emotional_or_practical_value: Konkreter Alltagsbezug, Tiefgang oder Humor.
-
-Antworte ausschließlich mit gültigem JSON. Keine Erklärungen, kein Markdown."""
-
-SCORE_USER_PROMPT = """Bewerte ALLE folgenden Kandidaten. Jeder Kandidat hat eine ID,
-eine Zeitposition (Anfang, Hauptteil, Schluss) und einen Beschreibungstext.
-
---- KANDIDATEN ---
-{clips_json}
-
-Antworte exakt in diesem JSON-Schema:
-{{"scores": [{{"id": 1, "hook_strength": 8, "standalone_clarity": 7, "emotional_or_practical_value": 9}}, ...]}}
-"""
 
 
 # ====================== LLM Wrapper ======================
@@ -436,12 +293,13 @@ def score_candidates_with_llm(entries, total_duration, llm):
         return None
 
 
-def _fallback_balance(entries, total_duration, target_count):
-    if not entries:
+def _fallback_balance(entries, total_duration, target_count, min_gap_sec=30):
+    if not entries or target_count <= 0:
         return []
     entries.sort(key=lambda x: x["sec"])
     selected = []
-    sector_size = total_duration / target_count
+    selected_secs = []
+    sector_size = total_duration / target_count if total_duration > 0 else 0.0
     used_indices = set()
 
     for i in range(target_count):
@@ -454,21 +312,29 @@ def _fallback_balance(entries, total_duration, target_count):
             if sector_start <= e["sec"] < sector_end:
                 candidates.append((idx, e))
 
-        if candidates:
-            idx, best = candidates[0]
+        chosen = None
+        for idx, e in candidates:
+            if all(abs(e["sec"] - s) >= min_gap_sec for s in selected_secs):
+                chosen = (idx, e)
+                break
+
+        if chosen is None:
+            remaining = [
+                (idx, e)
+                for idx, e in enumerate(entries)
+                if idx not in used_indices
+            ]
+            remaining.sort(key=lambda x: abs(x[1]["sec"] - sector_start))
+            for idx, e in remaining:
+                if all(abs(e["sec"] - s) >= min_gap_sec for s in selected_secs):
+                    chosen = (idx, e)
+                    break
+
+        if chosen is not None:
+            idx, best = chosen
             selected.append(best)
             used_indices.add(idx)
-        else:
-            remaining = []
-            for idx, e in enumerate(entries):
-                if idx not in used_indices:
-                    remaining.append((idx, e))
-            if remaining:
-                idx, best = min(
-                    remaining, key=lambda x: abs(x[1]["sec"] - sector_start)
-                )
-                selected.append(best)
-                used_indices.add(idx)
+            selected_secs.append(best["sec"])
 
     return sorted(selected, key=lambda x: x["sec"])
 
@@ -486,7 +352,9 @@ def balance_highlights_from_data(
     entries.sort(key=lambda x: x["sec"])
     scores = score_candidates_with_llm(entries, total_duration, llm)
     if not scores:
-        return _fallback_balance(entries, total_duration, target_count)
+        return _fallback_balance(
+            entries, total_duration, target_count, min_gap_sec=min_gap_sec
+        )
 
     selected = []
     selected_secs = []
@@ -719,6 +587,7 @@ def main():
     ap.add_argument("--end-boundary")
     ap.add_argument("--end-forward-tol")
     ap.add_argument("--title-model")
+    ap.add_argument("--force", action="store_true")
 
     args = ap.parse_args()
 
@@ -812,11 +681,26 @@ def main():
         )
 
     lines, spans, captions_output = [], [], []
+    accepted_spans: list[ClipSpan] = []
     generated_gemini_titles = {}
 
-    # --- GEMINI BATCH VERARBEITUNG FÜR TITEL ---
-    if llm and llm.is_gemini and args.llm_titles:
-        print("🚀 Sende Batch-Request für alle Titel an Gemini...")
+    out_md_path = pathlib.Path(args.out_md)
+    checkpoint_path = out_md_path.parent / "reel_spans.checkpoint.json"
+    checkpoint_clips: dict = {}
+    if not getattr(args, "force", False) and checkpoint_path.exists():
+        try:
+            loaded_cp = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_cp, dict):
+                checkpoint_clips = loaded_cp
+                print(
+                    f"♻️  Span-Checkpoint geladen ({len(checkpoint_clips)} Clips)."
+                )
+        except Exception:
+            checkpoint_clips = {}
+
+    # --- CLOUD BATCH VERARBEITUNG FÜR TITEL (Gemini / OpenAI / OpenRouter) ---
+    if llm and llm.is_cloud_llm and args.llm_titles:
+        print(f"🚀 Sende Batch-Request für alle Titel an {llm.provider}...")
         clips_text = "".join(
             [
                 f"\nCLIP {i}:\n{item['text']}\n---"
@@ -824,23 +708,72 @@ def main():
             ]
         )
         full_prompt = GEMINI_BATCH_USER_TEMPLATE.format(clips_text=clips_text)
-        json_str = llm.chat_json(GEMINI_BATCH_SYSTEM_PROMPT, full_prompt)
+        try:
+            json_str = llm.chat_json(GEMINI_BATCH_SYSTEM_PROMPT, full_prompt)
+        except Exception as e:
+            print(f"❌ Batch-Titel-Request fehlgeschlagen: {e}")
+            json_str = None
 
         if json_str:
             try:
                 data_list = json.loads(
                     json_str.replace("```json", "").replace("```", "").strip()
                 )
+                if isinstance(data_list, dict):
+                    data_list = data_list.get("titles", data_list.get("clips", []))
                 for item in data_list:
-                    generated_gemini_titles[item["id"]] = clean_title_final(
-                        item.get("title", "")
-                    )
+                    if isinstance(item, dict) and "id" in item:
+                        generated_gemini_titles[int(item["id"])] = clean_title_final(
+                            item.get("title", "")
+                        )
             except Exception as e:
                 print(f"❌ JSON Parse Error: {e}")
 
     for i, item in enumerate(selected_entries, 1):
         start_s = item["sec"]
         description = item["text"]
+        cp_key = f"{start_s:.3f}"
+
+        cached_clip = checkpoint_clips.get(cp_key)
+        if isinstance(cached_clip, dict) and cached_clip.get("end") is not None:
+            try:
+                c_start = parse_time_to_seconds(cached_clip["start"])
+                c_end = parse_time_to_seconds(cached_clip["end"])
+                c_title = str(cached_clip.get("title", "Clip Highlight"))
+                final_span = finalize_clip_span(
+                    c_start,
+                    c_end,
+                    c_title,
+                    media_duration,
+                    args.target_min,
+                    args.target_max,
+                )
+                ensure_no_finalized_overlap(accepted_spans + [final_span])
+                accepted_spans.append(final_span)
+                posts = {
+                    "monday": cached_clip.get("monday", {"headline": c_title, "body": ""}),
+                    "friday": cached_clip.get("friday", {"headline": c_title, "body": ""}),
+                }
+                lines.append(
+                    f"- [{seconds_to_hms_ms(final_span.start)} -> {seconds_to_hms_ms(final_span.end)}] {c_title}"
+                )
+                spans.append(cached_clip)
+                md_block = (
+                    f"### Reel {i}: {c_title}\n"
+                    f"**Clip:** {seconds_to_hms_ms(final_span.start)} - {seconds_to_hms_ms(final_span.end)}\n\n"
+                    f"#### 🗓️ MONDAY\n"
+                    f"**Headline:** {posts['monday']['headline']}\n\n"
+                    f"{posts['monday']['body']}\n\n"
+                    f"#### ⛪ FRIDAY\n"
+                    f"**Headline:** {posts['friday']['headline']}\n\n"
+                    f"{posts['friday']['body']}\n\n"
+                    f"---\n"
+                )
+                captions_output.append(md_block)
+                print(f"   ♻️  Clip {i} aus Checkpoint übernommen: {c_title}")
+                continue
+            except SpanValidationError:
+                pass
 
         # A.0 ACOUSTIC START SNAP (only when WhisperX words are available)
         if words:
@@ -881,7 +814,7 @@ def main():
                 max_duration=args.target_max,
             )
 
-        # A.3 FINAL VALIDATION: clamp over-long ends, reject impossible spans.
+        # A.3 FINAL VALIDATION: clamp over-long ends, reject impossible or overlapping spans.
         try:
             final_span = finalize_clip_span(
                 start_s,
@@ -891,18 +824,20 @@ def main():
                 args.target_min,
                 args.target_max,
             )
+            ensure_no_finalized_overlap(accepted_spans + [final_span])
         except SpanValidationError as e:
             print(f"⚠️ Clip {i} verworfen: {e}")
             continue
+        accepted_spans.append(final_span)
         start_s = final_span.start
         end_s = final_span.end
 
         # B. TITLE GENERATION
         title = "Clip Highlight"
-        if llm and llm.is_gemini:
-            title = generated_gemini_titles.get(i, clean_title_final(description))
-            if not title:
-                title = " ".join(description.split()[:5]) + "."
+        if llm and i in generated_gemini_titles and generated_gemini_titles[i]:
+            title = generated_gemini_titles[i]
+        elif llm and llm.is_cloud_llm and args.llm_titles:
+            title = clean_title_final(description) or (" ".join(description.split()[:5]) + ".")
         elif llm:
             title = llm_transform_title(llm, description)
         else:
@@ -919,16 +854,17 @@ def main():
             posts = llm_generate_posts(llm, title, ctx_for_posts, next_sunday)
 
         lines.append(f"- [{seconds_to_hms_ms(start_s)} -> {seconds_to_hms_ms(end_s)}] {title}")
-        spans.append(
-            {
-                "start": seconds_to_hms_ms(start_s),
-                "end": seconds_to_hms_ms(end_s),
-                "title": title,
-                "monday": posts["monday"],
-                "friday": posts["friday"],
-                "finalized": True,
-            }
-        )
+        span_record = {
+            "start": seconds_to_hms_ms(start_s),
+            "end": seconds_to_hms_ms(end_s),
+            "title": title,
+            "monday": posts["monday"],
+            "friday": posts["friday"],
+            "finalized": True,
+        }
+        spans.append(span_record)
+        checkpoint_clips[cp_key] = span_record
+        save_json(checkpoint_path, checkpoint_clips)
 
         md_block = (
             f"### Reel {i}: {title}\n"
@@ -945,7 +881,6 @@ def main():
         print(f"   Clip {i} ({seconds_to_hms(start_s)}): {title}")
 
     # Output
-    out_md_path = pathlib.Path(args.out_md)
     out_md_path.write_text("\n".join(lines), encoding="utf-8")
 
     captions_file = out_md_path.parent / "reels_content.md"
@@ -956,6 +891,8 @@ def main():
         pathlib.Path(args.out_json).write_text(
             json.dumps(spans, indent=2, ensure_ascii=False), encoding="utf-8"
         )
+    if checkpoint_path.exists():
+        checkpoint_path.unlink()
     print("Fertig.")
 
 

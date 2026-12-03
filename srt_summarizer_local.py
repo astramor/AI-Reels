@@ -278,6 +278,9 @@ def run(args):
     if openrouter_key:
         conf["openrouter_api_key"] = openrouter_key
         conf["openrouter_api_key_explicit"] = True
+    req_timeout = getattr(args, "timeout", None)
+    if req_timeout:
+        conf["llm_timeout"] = req_timeout
 
     llm = UnifiedLLM(conf)
     logger.info(
@@ -335,62 +338,84 @@ def run(args):
     )
     (out_dir / "transcript_predigt.txt").write_text(transcript, encoding="utf-8")
 
-    # 5. Summary
-    chunks = [
-        transcript[i : i + c_size]
-        for i in range(0, len(transcript), c_size)
-    ]
-    parts = []
-    logger.info(f"--- Summary ({len(chunks)} Chunks, c_size={c_size}) ---")
-    for chunk in chunks:
-        parts.append(
-            llm.chat(
+    force_rebuild = bool(getattr(args, "force", False))
+
+    # 5. Summary (mit Checkpoint-Resume)
+    summary_path = out_dir / "summary.md"
+    if not force_rebuild and summary_path.exists() and summary_path.stat().st_size > 0:
+        full_sum = summary_path.read_text(encoding="utf-8")
+        logger.info("--- Summary aus Checkpoint geladen (summary.md) ---")
+    else:
+        chunks = [
+            transcript[i : i + c_size]
+            for i in range(0, len(transcript), c_size)
+        ]
+        parts = []
+        logger.info(f"--- Summary ({len(chunks)} Chunks, c_size={c_size}) ---")
+        for chunk in chunks:
+            parts.append(
+                llm.chat(
+                    "Du bist Redakteur.",
+                    prompt_chunk.format(chunk=chunk),
+                    temp=0.1,
+                )
+            )
+
+        if len(parts) == 1:
+            full_sum = parts[0]
+        else:
+            full_sum = llm.chat(
                 "Du bist Redakteur.",
-                prompt_chunk.format(chunk=chunk),
+                prompt_merge.format(parts="\n".join(parts)),
                 temp=0.1,
             )
-        )
+        summary_path.write_text(full_sum, encoding="utf-8")
 
-    if len(parts) == 1:
-        full_sum = parts[0]
-    else:
-        full_sum = llm.chat(
-            "Du bist Redakteur.",
-            prompt_merge.format(parts="\n".join(parts)),
-            temp=0.1,
-        )
-    (out_dir / "summary.md").write_text(full_sum, encoding="utf-8")
-
-    # 6. Highlights scouting
-    logger.info("--- Highlights Scouting ---")
+    # 6. Highlights scouting (mit Checkpoint-Resume)
     candidates = build_highlight_candidates(items)
-    candidate_lines = [
-        f"[{seconds_to_hms_ms(c['start'])}] {c['text']}" for c in candidates
-    ]
-    hl_chunks = []
-    current_lines = []
-    current_len = 0
+    longlist_path = out_dir / "highlights_longlist.md"
+    if (
+        not force_rebuild
+        and longlist_path.exists()
+        and longlist_path.stat().st_size > 0
+    ):
+        longlist = [
+            line
+            for line in longlist_path.read_text(encoding="utf-8").splitlines()
+            if "[" in line
+        ]
+        logger.info(
+            f"--- Longlist aus Checkpoint geladen ({len(longlist)} Einträge) ---"
+        )
+    else:
+        logger.info("--- Highlights Scouting ---")
+        candidate_lines = [
+            f"[{seconds_to_hms_ms(c['start'])}] {c['text']}" for c in candidates
+        ]
+        hl_chunks = []
+        current_lines = []
+        current_len = 0
 
-    for candidate in candidate_lines:
-        if current_len + len(candidate) > c_size:
+        for candidate in candidate_lines:
+            if current_len + len(candidate) > c_size:
+                hl_chunks.append("\n".join(current_lines))
+                current_lines = []
+                current_len = 0
+            current_lines.append(candidate)
+            current_len += len(candidate)
+
+        if current_lines:
             hl_chunks.append("\n".join(current_lines))
-            current_lines = []
-            current_len = 0
-        current_lines.append(candidate)
-        current_len += len(candidate)
 
-    if current_lines:
-        hl_chunks.append("\n".join(current_lines))
+        longlist = []
+        for i, chunk in enumerate(hl_chunks):
+            logger.info(f"Scout Chunk {i + 1}/{len(hl_chunks)}...")
+            res = llm.chat("Scout", prompt_map.format(block=chunk), temp=0.3)
+            longlist.extend([line for line in res.splitlines() if "[" in line])
 
-    longlist = []
-    for i, chunk in enumerate(hl_chunks):
-        logger.info(f"Scout Chunk {i + 1}/{len(hl_chunks)}...")
-        res = llm.chat("Scout", prompt_map.format(block=chunk), temp=0.3)
-        longlist.extend([line for line in res.splitlines() if "[" in line])
-
-    (out_dir / "highlights_longlist.md").write_text(
-        "\n".join(longlist), encoding="utf-8"
-    )
+        longlist_path.write_text(
+            "\n".join(longlist), encoding="utf-8"
+        )
 
     # 7. Reduce / curation
     logger.info(f"Reducing ({len(longlist)} Candidates)...")
@@ -478,6 +503,7 @@ def main():
     ap.add_argument("--preset")
     ap.add_argument("--min-gap-sec", type=int)
     ap.add_argument("--timeout", type=int)
+    ap.add_argument("--force", action="store_true")
 
     args = ap.parse_args()
 

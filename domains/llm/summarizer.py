@@ -113,7 +113,10 @@ class SermonSummarizer:
 
     def chat_json(self, sys_p: str, user_p: str, temp: float = 0.2) -> str:
         """Sendet einen Request an das LLM mit Anweisung für JSON-Ausgabe."""
-        raw = self.llm.chat_json(sys_p, user_p, temp=temp)
+        try:
+            raw = self.llm.chat_json(sys_p, user_p, temp=temp)
+        except ValueError as exc:
+            raise LLMInvalidJsonError(str(exc)) from exc
         if not raw:
             raise LLMApiError("LLM-Ausgabe war leer.")
         return raw
@@ -145,6 +148,7 @@ class SermonSummarizer:
         sermon_start: Optional[str] = None,
         sermon_end: Optional[str] = None,
         export_sermon_srt: Optional[str] = None,
+        force_rebuild: bool = False,
     ):
         if (
             not isinstance(max_highlights, int)
@@ -193,7 +197,7 @@ class SermonSummarizer:
             transcript_for_json, encoding="utf-8"
         )
 
-        # 1. Summary erstellen: cloud vs. local prompts and chunk sizes.
+        # 1. Summary erstellen (mit Checkpoint-Resume)
         if self.llm.is_cloud_llm:
             prompt_chunk = GEMINI_PROMPT_CHUNK
             prompt_merge = GEMINI_PROMPT_MERGE
@@ -203,60 +207,79 @@ class SermonSummarizer:
             prompt_merge = OLLAMA_PROMPT_MERGE
             c_size = 6000
 
-        chunks = [
-            transcript_for_json[i : i + c_size]
-            for i in range(0, len(transcript_for_json), c_size)
-        ]
-        parts = []
-        logger.info(f"--- Summary ({len(chunks)} Chunks, c_size={c_size}) ---")
-        for c in chunks:
-            parts.append(
-                self.chat(
+        summary_path = out_dir / "summary.md"
+        if not force_rebuild and summary_path.exists() and summary_path.stat().st_size > 0:
+            full_sum = summary_path.read_text(encoding="utf-8")
+            logger.info("--- Summary aus Checkpoint geladen (summary.md) ---")
+        else:
+            chunks = [
+                transcript_for_json[i : i + c_size]
+                for i in range(0, len(transcript_for_json), c_size)
+            ]
+            parts = []
+            logger.info(f"--- Summary ({len(chunks)} Chunks, c_size={c_size}) ---")
+            for c in chunks:
+                parts.append(
+                    self.chat(
+                        "Du bist Redakteur.",
+                        prompt_chunk.format(chunk=c),
+                        temp=0.1,
+                    )
+                )
+
+            if len(parts) == 1:
+                full_sum = parts[0]
+            else:
+                full_sum = self.chat(
                     "Du bist Redakteur.",
-                    prompt_chunk.format(chunk=c),
+                    prompt_merge.format(parts="\n".join(parts)),
                     temp=0.1,
                 )
-            )
+            summary_path.write_text(full_sum, encoding="utf-8")
 
-        if len(parts) == 1:
-            full_sum = parts[0]
-        else:
-            full_sum = self.chat(
-                "Du bist Redakteur.",
-                prompt_merge.format(parts="\n".join(parts)),
-                temp=0.1,
-            )
-        (out_dir / "summary.md").write_text(full_sum, encoding="utf-8")
-
-        # 2. Highlights Scouting (Stage 1: Candidates via Chunking)
-        logger.info("--- Highlights Scouting (Stage 1: Candidates) ---")
-        longlist_candidates = []
-
-        scout_chunks = [
-            transcript_for_json[i : i + c_size]
-            for i in range(0, len(transcript_for_json), c_size)
-        ]
-
-        for i, chunk in enumerate(scout_chunks):
-            logger.info(f"Scout Chunk {i + 1}/{len(scout_chunks)}...")
-            user_msg = JSON_HIGHLIGHT_USER_PROMPT.format(transcript=chunk)
+        # 2. Highlights Scouting (Stage 1: Candidates via Chunking, mit Checkpoint-Resume)
+        stage1_path = out_dir / "highlights_stage1_parsed.json"
+        longlist_candidates = None
+        if not force_rebuild and stage1_path.exists():
             try:
-                raw_res = self.chat_json(
-                    JSON_HIGHLIGHT_SYSTEM_PROMPT, user_msg, temp=0.3
-                )
-                parsed = self.extract_json_from_llm_response(raw_res)
-                longlist_candidates.extend(parsed.get("highlights", []))
+                cached = json.loads(stage1_path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and isinstance(cached.get("highlights"), list):
+                    longlist_candidates = cached["highlights"]
+                    logger.info(
+                        f"--- Stage 1 Kandidaten aus Checkpoint geladen ({len(longlist_candidates)}) ---"
+                    )
             except Exception as e:
-                logger.warning(f"Fehler in Scout Chunk {i+1}: {e}")
+                logger.warning(f"Stage-1-Checkpoint ungültig, starte neu: {e}")
 
-        (out_dir / "highlights_stage1_parsed.json").write_text(
-            json.dumps(
-                {"highlights": longlist_candidates},
-                indent=2,
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
+        if longlist_candidates is None:
+            logger.info("--- Highlights Scouting (Stage 1: Candidates) ---")
+            longlist_candidates = []
+
+            scout_chunks = [
+                transcript_for_json[i : i + c_size]
+                for i in range(0, len(transcript_for_json), c_size)
+            ]
+
+            for i, chunk in enumerate(scout_chunks):
+                logger.info(f"Scout Chunk {i + 1}/{len(scout_chunks)}...")
+                user_msg = JSON_HIGHLIGHT_USER_PROMPT.format(transcript=chunk)
+                try:
+                    raw_res = self.chat_json(
+                        JSON_HIGHLIGHT_SYSTEM_PROMPT, user_msg, temp=0.3
+                    )
+                    parsed = self.extract_json_from_llm_response(raw_res)
+                    longlist_candidates.extend(parsed.get("highlights", []))
+                except Exception as e:
+                    logger.warning(f"Fehler in Scout Chunk {i+1}: {e}")
+
+            stage1_path.write_text(
+                json.dumps(
+                    {"highlights": longlist_candidates},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
 
         # 3. Highlights Selection (Stage 2: Curation)
         logger.info("--- Highlights Selection (Stage 2: Curation) ---")

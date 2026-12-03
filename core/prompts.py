@@ -297,3 +297,25 @@ GIB GENAU DIESES FORMAT AUS:
 HEADLINE: [Stimmungsvolle Headline]
 BODY: [Dein Text, die Einladung, die Fakten und Hashtags]
 """
+
+# ==============================================================================
+# 4. CANDIDATE SCORING (build_highlight_spans)
+# ==============================================================================
+
+SCORE_SYSTEM_PROMPT = """Du bist ein Social-Media-Redakteur für virale Reels.
+Bewerte Predigt-Highlight-Kandidaten mit drei Kriterien auf einer Skala von 1 bis 10:
+1. hook_strength: Sofortige Aufmerksamkeit und Neugier-Faktor in den ersten 3 Sekunden.
+2. standalone_clarity: Verständlichkeit ohne Vorwissen aus dem Rest der Predigt.
+3. emotional_or_practical_value: Konkreter Alltagsbezug, Tiefgang oder Humor.
+
+Antworte ausschließlich mit gültigem JSON. Keine Erklärungen, kein Markdown."""
+
+SCORE_USER_PROMPT = """Bewerte ALLE folgenden Kandidaten. Jeder Kandidat hat eine ID,
+eine Zeitposition (Anfang, Hauptteil, Schluss) und einen Beschreibungstext.
+
+--- KANDIDATEN ---
+{clips_json}
+
+Antworte exakt in diesem JSON-Schema:
+{{"scores": [{{"id": 1, "hook_strength": 8, "standalone_clarity": 7, "emotional_or_practical_value": 9}}, ...]}}
+"""

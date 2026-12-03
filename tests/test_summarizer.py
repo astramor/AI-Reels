@@ -47,8 +47,8 @@ CURATION_PAYLOAD = {
     "highlights": [
         {
             "title": "Curated",
-            "start": 100.0,
-            "end": 130.0,
+            "start": 120.0,
+            "end": 150.0,
             "reason": "R",
             "hook": "H",
             "confidence": 0.9,
@@ -393,7 +393,7 @@ def test_max_highlights_insufficient_valid_candidates_returns_fewer(tmp_path):
     make_srt(srt_path, count=10, text_len=50)
     out_dir = tmp_path / "out"
 
-    curation = {"highlights": [highlight_item("Curated", 100.0, 130.0)]}
+    curation = {"highlights": [highlight_item("Curated", 120.0, 150.0)]}
     scout = {
         "highlights": [
             {"title": "Bad", "start": "x", "end": 30.0, "reason": "R"},
@@ -420,7 +420,7 @@ def test_max_highlights_duplicate_candidates_are_deduplicated(tmp_path):
     make_srt(srt_path, count=10, text_len=50)
     out_dir = tmp_path / "out"
 
-    curation = {"highlights": [highlight_item("Curated", 100.0, 130.0)]}
+    curation = {"highlights": [highlight_item("Curated", 120.0, 150.0)]}
     scout = {
         "highlights": [
             highlight_item("Dup1", 40.0, 70.0),
