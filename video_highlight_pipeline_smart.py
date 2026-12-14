@@ -21,7 +21,7 @@ from domains.video.renderer import (
 from domains.vision.tracker import FaceTracker
 from domains.transcription.processor import SubtitleProcessor
 from domains.highlights.parser import HighlightParser, Highlight
-from domains.llm.summarizer import SermonSummarizer
+from domains.highlights.pipeline import generate_reel_spans
 from domains.video.hardware import detect_available_nvenc_codecs
 from core.config import settings
 from core.commands import resolve_venv_binary, run_command
@@ -448,23 +448,35 @@ def run_smart_pipeline(
     else:
         final_spans_json = Path(spans_json)
     if not final_spans_json.exists() or force_rebuild:
-        logger.info(f"✨ Generiere Highlights aus {srt_input.name}...")
+        logger.info(f"✨ Generiere Highlights, Spans & Captions aus {srt_input.name}...")
         t_start = time.time()
-        summarizer = SermonSummarizer(settings)
-        res = summarizer.process(
-            str(srt_input), str(am.work_dir), force_rebuild=force_rebuild
+        res = generate_reel_spans(
+            srt_input=srt_input,
+            work_dir=am.work_dir,
+            settings_obj=settings,
+            transcription_json=transcription_json,
+            force_rebuild=force_rebuild,
         )
-        
-        # --- NEU: VRAM freigeben ---
-        summarizer.unload()
-        del summarizer
-        # ---------------------------
 
-        # Pfad-Abgleich
-        gen_hl = Path(res["highlights_path"])
-        if gen_hl.resolve() != final_spans_json.resolve():
-            shutil.copy(gen_hl, final_spans_json)
-            
+        gen_spans = res.get("spans_json")
+        if gen_spans and gen_spans.exists() and gen_spans.resolve() != final_spans_json.resolve():
+            shutil.copy(gen_spans, final_spans_json)
+
+        # Begleit-Artefakte (Captions & Review-Preview) direkt in den Ausgabeordner spiegeln
+        for key in ("captions_md", "preview_html"):
+            art = res.get(key)
+            if art and art.exists():
+                dst = base_out_dir / art.name
+                if art.resolve() != dst.resolve():
+                    shutil.copy(art, dst)
+
+        if res.get("corrected_json") and res["corrected_json"].exists():
+            transcription_json = res["corrected_json"]
+            logger.info(f"✍️ Nutze korrigierte Wort-JSON für Karaoke: {transcription_json.name}")
+
+        if res.get("sermon_srt") and res["sermon_srt"].exists():
+            srt_input = res["sermon_srt"]
+
         am.log_step("LLM Highlights", "SUCCESS", duration_sec=time.time() - t_start)
     else:
         am.log_step("LLM Highlights", "SKIPPED", details="Artifact already exists")

@@ -220,6 +220,24 @@ CUTTER_USER_PROMPT = """Bestimme den optimalen bidirektionalen Schnitt (`start` 
 {context}
 </context>"""
 
+BATCH_CUTTER_SYSTEM_PROMPT = """Du bist ein präziser Video-Editor für knackige Kurz-Reels (Instagram Reels / TikTok / YouTube Shorts).
+Du erhältst {clip_count} Highlight-Kandidaten mit jeweils eigenem `<context>` rund um `<<< ANKER >>>`.
+Bestimme für JEDEN Kandidaten den optimalen bidirektionalen Schnitt (`start` und `end`).
+
+HARTE REGELN:
+1. ZIEL-LÄNGE: Sweet Spot {ideal_min_s} bis {ideal_max_s} Sekunden (Minimum {min_s}s, Maximum {max_s}s). Nutze die relativen Offsets (`-10s`, `+22s`) pro Zeile.
+2. BIDIREKTIONALER SCHNITT: Starte direkt beim Anker (bei Eröffnungs-These) oder 1–3 Sätze DAVOR (bei Schluss-Pointe).
+3. ERSTE-POINTE-ABBRUCHREGEL: Beende jeden Clip sofort nach der ersten runden Pointe an einem echten Satzende (`.`, `!`, `?`).
+4. VERBOTEN: Kein zweiter Gedanke, kein Themen-/Sprecherwechsel, keine Gemeinde-Ansagen oder Gebete.
+5. Nutze ausschließlich exakte Zeitstempel (Zeilen-Start für `start`, Zeilen-Ende für `end`) aus dem jeweiligen Kontext."""
+
+BATCH_CUTTER_USER_PROMPT = """Bestimme die optimalen Schnittgrenzen (`start`, `end`) für alle {clip_count} Clips.
+- Harte Grenzen: {min_s}s bis {max_s}s | Sweet Spot: {ideal_min_s}s bis {ideal_max_s}s
+
+<clips>
+{clips_json}
+</clips>"""
+
 GEMINI_BATCH_SYSTEM_PROMPT = """Du bist ein Experte für virale Video-Titel auf TikTok/Reels.
 Generiere für jeden Clip einen genialen "Visual Hook" im einheitlichen, modernen Stil.
 

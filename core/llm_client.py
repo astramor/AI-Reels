@@ -496,6 +496,110 @@ class UnifiedLLM:
         self._models: Dict[str, str] = {}
         self._step_clients: Dict[str, "UnifiedLLM"] = {}
         self.last_error: Optional[str] = None
+        self.usage_stats: Dict[str, Any] = {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "total_latency_sec": 0.0,
+            "by_provider": {},
+        }
+
+    def _record_usage(
+        self, provider: str, model: str, latency_sec: float, response_obj: Any
+    ) -> None:
+        """Record actually measured latency and token usage from provider responses."""
+        prompt_tok = 0
+        comp_tok = 0
+        total_tok = 0
+
+        if response_obj is not None:
+            # OpenAI / OpenRouter / llama-server
+            usage = getattr(response_obj, "usage", None)
+            if usage is not None:
+                prompt_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+                comp_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+                total_tok = int(getattr(usage, "total_tokens", 0) or (prompt_tok + comp_tok))
+            # Google Gemini (google-genai)
+            elif getattr(response_obj, "usage_metadata", None) is not None:
+                um = response_obj.usage_metadata
+                prompt_tok = int(getattr(um, "prompt_token_count", 0) or 0)
+                comp_tok = int(getattr(um, "candidates_token_count", 0) or 0)
+                total_tok = int(getattr(um, "total_token_count", 0) or (prompt_tok + comp_tok))
+            # Ollama dict response
+            elif isinstance(response_obj, dict):
+                prompt_tok = int(response_obj.get("prompt_eval_count") or 0)
+                comp_tok = int(response_obj.get("eval_count") or 0)
+                total_tok = prompt_tok + comp_tok
+
+        self.usage_stats["calls"] += 1
+        self.usage_stats["prompt_tokens"] += prompt_tok
+        self.usage_stats["completion_tokens"] += comp_tok
+        self.usage_stats["total_tokens"] += total_tok
+        self.usage_stats["total_latency_sec"] = round(
+            self.usage_stats["total_latency_sec"] + max(0.0, float(latency_sec)), 4
+        )
+        key = f"{provider}/{model}"
+        bucket = self.usage_stats["by_provider"].setdefault(
+            key,
+            {
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "total_latency_sec": 0.0,
+            },
+        )
+        bucket["calls"] += 1
+        bucket["prompt_tokens"] += prompt_tok
+        bucket["completion_tokens"] += comp_tok
+        bucket["total_tokens"] += total_tok
+        bucket["total_latency_sec"] = round(
+            bucket["total_latency_sec"] + max(0.0, float(latency_sec)), 4
+        )
+
+    def get_usage_summary(self) -> Dict[str, Any]:
+        """Aggregate measured calls, tokens, and latency across self and all step clients."""
+        agg: Dict[str, Any] = {
+            "calls": self.usage_stats["calls"],
+            "prompt_tokens": self.usage_stats["prompt_tokens"],
+            "completion_tokens": self.usage_stats["completion_tokens"],
+            "total_tokens": self.usage_stats["total_tokens"],
+            "total_latency_sec": self.usage_stats["total_latency_sec"],
+            "by_provider": {k: dict(v) for k, v in self.usage_stats["by_provider"].items()},
+        }
+        seen = {id(self)}
+        for child in self._step_clients.values():
+            if id(child) in seen:
+                continue
+            seen.add(id(child))
+            cs = child.usage_stats
+            agg["calls"] += cs["calls"]
+            agg["prompt_tokens"] += cs["prompt_tokens"]
+            agg["completion_tokens"] += cs["completion_tokens"]
+            agg["total_tokens"] += cs["total_tokens"]
+            agg["total_latency_sec"] = round(
+                agg["total_latency_sec"] + cs["total_latency_sec"], 4
+            )
+            for k, v in cs["by_provider"].items():
+                b = agg["by_provider"].setdefault(
+                    k,
+                    {
+                        "calls": 0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "total_tokens": 0,
+                        "total_latency_sec": 0.0,
+                    },
+                )
+                b["calls"] += v["calls"]
+                b["prompt_tokens"] += v["prompt_tokens"]
+                b["completion_tokens"] += v["completion_tokens"]
+                b["total_tokens"] += v["total_tokens"]
+                b["total_latency_sec"] = round(
+                    b["total_latency_sec"] + v["total_latency_sec"], 4
+                )
+        return agg
 
     @classmethod
     def from_settings(cls, settings_obj: Any, step: Optional[str] = None) -> "UnifiedLLM":
@@ -851,6 +955,7 @@ class UnifiedLLM:
                 )
                 if thinking_cfg is not None:
                     config_kwargs["thinking_config"] = thinking_cfg
+                t_req = time.monotonic()
                 try:
                     res = self._call_with_retry(
                         lambda: client.models.generate_content(
@@ -872,6 +977,7 @@ class UnifiedLLM:
                         )
                     else:
                         raise
+                self._record_usage(provider, model, time.monotonic() - t_req, res)
                 self.last_error = None
                 return clean_thinking(res.text)
             except Exception as e:
@@ -914,9 +1020,11 @@ class UnifiedLLM:
                         kwargs["response_format"] = {"type": "json_object"}
                 if max_tokens:
                     kwargs["max_tokens"] = max_tokens
+                t_req = time.monotonic()
                 res = self._call_with_retry(
                     lambda: client.chat.completions.create(**kwargs)
                 )
+                self._record_usage(provider, model, time.monotonic() - t_req, res)
                 self.last_error = None
                 return clean_thinking(res.choices[0].message.content)
             except Exception as e:
@@ -997,7 +1105,9 @@ class UnifiedLLM:
                         )
                     else:
                         kwargs["format"] = "json"
+                t_req = time.monotonic()
                 resp = self._call_with_retry(lambda: client.chat(**kwargs))
+                self._record_usage(provider, model, time.monotonic() - t_req, resp)
                 self.last_error = None
                 return clean_thinking(resp["message"]["content"])
             except Exception as e:

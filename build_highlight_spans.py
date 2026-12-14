@@ -19,6 +19,8 @@ from core.artifacts import generate_review_preview_html, save_json
 from core.prompts import (
     BATCH_CONTENT_SYSTEM_PROMPT,
     BATCH_CONTENT_USER_PROMPT,
+    BATCH_CUTTER_SYSTEM_PROMPT,
+    BATCH_CUTTER_USER_PROMPT,
     CUTTER_SYSTEM_PROMPT,
     CUTTER_USER_PROMPT,
     GEMINI_BATCH_SYSTEM_PROMPT,
@@ -34,6 +36,7 @@ from core.prompts import (
     SCORE_USER_PROMPT,
 )
 from core.schemas import (
+    BatchClipCutResult,
     BatchReelContent,
     CandidateScoreList,
     ClipCutResult,
@@ -285,6 +288,106 @@ def resolve_prosodic_end_under_max(
     return start_s + min(max_dur, max(min_dur, target_center))
 
 
+def cut_clips_batch(
+    subs,
+    candidates: list[dict],
+    cutting_llm,
+    *,
+    min_s: float,
+    max_s: float,
+    ideal_min_s: float,
+    ideal_max_s: float,
+    pre_sec: float = 18.0,
+) -> dict[int, tuple[float, float]]:
+    """Cut multiple uncached clip candidates in ONE structured cloud LLM call.
+
+    Returns a mapping ``{clip_id: (start_s, end_s)}`` containing only validated
+    SRT cue boundaries; missing or invalid items fall back to per-clip cutting.
+    """
+    if (
+        not cutting_llm
+        or len(candidates) < 2
+        or not getattr(cutting_llm, "is_cloud_llm", False)
+        or not hasattr(cutting_llm, "chat_json")
+    ):
+        return {}
+
+    clips_payload = []
+    anchor_by_id: dict[int, float] = {}
+    for cand in candidates:
+        cid = int(cand["id"])
+        anchor_s = float(cand["sec"])
+        anchor_by_id[cid] = anchor_s
+        ctx_bidir = collect_context_timed(
+            subs,
+            anchor_s,
+            max_s + 8.0,
+            pre_sec=min(float(pre_sec), anchor_s),
+            show_relative=True,
+        )
+        clips_payload.append(
+            {
+                "id": cid,
+                "anchor": seconds_to_hms_ms(anchor_s),
+                "description": cand["text"],
+                "context": ctx_bidir,
+            }
+        )
+
+    sys_p = BATCH_CUTTER_SYSTEM_PROMPT.format(
+        clip_count=len(clips_payload),
+        min_s=int(min_s),
+        max_s=int(max_s),
+        ideal_min_s=int(ideal_min_s),
+        ideal_max_s=int(ideal_max_s),
+    )
+    user_p = BATCH_CUTTER_USER_PROMPT.format(
+        clip_count=len(clips_payload),
+        min_s=int(min_s),
+        max_s=int(max_s),
+        ideal_min_s=int(ideal_min_s),
+        ideal_max_s=int(ideal_max_s),
+        clips_json=json.dumps(clips_payload, ensure_ascii=False, indent=2),
+    )
+    try:
+        batch_res = invoke_structured_json(
+            cutting_llm,
+            sys_p,
+            user_p,
+            BatchClipCutResult,
+            temp=0.1,
+            max_tokens=2048,
+            step_name="cutting",
+        )
+    except Exception as exc:
+        print(f"⚠️ Batch-Cutting fehlgeschlagen, nutze Einzel-Fallback: {exc}")
+        return {}
+
+    if not batch_res or not batch_res.cuts:
+        return {}
+
+    validated: dict[int, tuple[float, float]] = {}
+    for item in batch_res.cuts:
+        if item.id not in anchor_by_id:
+            continue
+        anchor_s = anchor_by_id[item.id]
+        cand_start = extract_timestamp_from_llm_response(item.start)
+        cand_end = extract_timestamp_from_llm_response(item.end)
+        if cand_start is not None:
+            cand_start = _validate_cue_boundary(subs, cand_start, is_end=False)
+        if cand_end is not None:
+            cand_end = _validate_cue_boundary(subs, cand_end, is_end=True)
+        if (
+            cand_start is not None
+            and cand_end is not None
+            and cand_end > cand_start
+            and cand_start >= max(0.0, anchor_s - float(pre_sec) - 2.0)
+            and cand_start <= anchor_s + 5.0
+        ):
+            validated[item.id] = (cand_start, cand_end)
+    return validated
+
+
 def cut_clip_bidirectionally(
     subs,
     words,
@@ -300,6 +403,7 @@ def cut_clip_bidirectionally(
     media_duration: Optional[float] = None,
     min_allowed_start: float = 0.0,
     pre_sec: float = 18.0,
+    precomputed_cut: Optional[tuple[float, float]] = None,
 ) -> tuple[float, float]:
     """Determine (start_s, end_s) around ``anchor_s`` with bidirectional LLM cutting
     and prosodic fallback under ``max_s`` instead of hard mid-sentence clamping.
@@ -309,7 +413,13 @@ def cut_clip_bidirectionally(
     ideal_dur = (float(ideal_min_s) + float(ideal_max_s)) / 2.0
     effective_pre = max(0.0, min(float(pre_sec), start_s - float(min_allowed_start)))
 
-    if cutting_llm:
+    if precomputed_cut is not None:
+        pc_start, pc_end = precomputed_cut
+        if pc_start >= float(min_allowed_start) and pc_end > pc_start:
+            start_s = pc_start
+            end_s = pc_end
+
+    if end_s is None and cutting_llm:
         use_structured = bool(
             getattr(cutting_llm, "is_cloud_llm", False) and hasattr(cutting_llm, "chat_json")
         )
@@ -981,7 +1091,7 @@ def llm_generate_posts(llm, title, context, next_sunday_info):
 # ====================== MAIN ======================
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--highlights", required=True)
     ap.add_argument("--srt", required=True)
@@ -1017,7 +1127,11 @@ def main():
     ap.add_argument("--caption-model", default=None)
     ap.add_argument("--force", action="store_true")
 
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    return run_span_builder(args)
+
+
+def run_span_builder(args):
     load_dotenv_into_environ()
 
     # 1. Config aus der Datei laden
@@ -1152,6 +1266,27 @@ def main():
         else config.get("span_target_max", min(args.target_max, max(ideal_min_s + 2, 28)))
     )
 
+    uncached_for_batch_cut = [
+        {"id": i, "sec": item["sec"], "text": item["text"]}
+        for i, item in enumerate(selected_entries, 1)
+        if f"{item['sec']:.3f}" not in checkpoint_clips
+    ]
+    batch_cuts: dict[int, tuple[float, float]] = {}
+    if cutting_llm and len(uncached_for_batch_cut) >= 2 and getattr(cutting_llm, "is_cloud_llm", False):
+        print(
+            f"✂️  Sende gebündelten Multi-Clip-Cut-Request ({len(uncached_for_batch_cut)} Clips) "
+            f"an {cutting_llm.provider}..."
+        )
+        batch_cuts = cut_clips_batch(
+            subs,
+            uncached_for_batch_cut,
+            cutting_llm,
+            min_s=args.target_min,
+            max_s=args.target_max,
+            ideal_min_s=ideal_min_s,
+            ideal_max_s=ideal_max_s,
+        )
+
     prepared_clips: list[dict] = []
     for i, item in enumerate(selected_entries, 1):
         start_s = item["sec"]
@@ -1204,6 +1339,7 @@ def main():
             ideal_max_s=ideal_max_s,
             media_duration=media_duration,
             min_allowed_start=min_allowed_start,
+            precomputed_cut=batch_cuts.get(i),
         )
 
         try:
@@ -1378,6 +1514,13 @@ def main():
     preview_file = out_md_path.parent / "preview.html"
     generate_review_preview_html(spans, preview_file)
     print(f"🖼️  Review-Preview gespeichert in: {preview_file.name}")
+    if llm is not None and hasattr(llm, "get_usage_summary"):
+        telemetry = llm.get_usage_summary()
+        save_json(out_md_path.parent / "llm_telemetry.json", telemetry)
+        print(
+            f"📊 LLM-Telemetrie: {telemetry['calls']} Calls | "
+            f"{telemetry['total_tokens']} Tokens | {telemetry['total_latency_sec']:.2f}s"
+        )
     if checkpoint_path.exists():
         checkpoint_path.unlink()
     print("Fertig.")

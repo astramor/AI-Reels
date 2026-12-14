@@ -505,3 +505,40 @@ def test_openai_provider_defaults_to_openai_api_not_openrouter(monkeypatch):
     llm._init_provider("openai")
     assert llm.openai_base_url == "https://api.openai.com/v1"
     assert constructed == [("https://api.openai.com/v1", "fake-openai-key")]
+
+
+def test_unified_llm_records_and_aggregates_token_and_latency_telemetry(monkeypatch):
+    class UsageOpenAIClient:
+        def __init__(self, base_url, api_key, timeout=None):
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        def create(self, **kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))],
+                usage=SimpleNamespace(prompt_tokens=120, completion_tokens=45, total_tokens=165),
+            )
+
+    monkeypatch.setattr(llm_client, "OpenAI", UsageOpenAIClient)
+    llm = UnifiedLLM(
+        {
+            "llm_provider": "openrouter",
+            "openrouter_api_key": "fake-key",
+            "openrouter_model": "deepseek/deepseek-v4.1-flash-1017",
+            "llm_steps": {
+                "titles": {
+                    "provider": "openrouter",
+                    "model": "deepseek/deepseek-v4.1-flash-1017",
+                }
+            },
+        }
+    )
+    assert llm.chat("sys", "user") == '{"ok": true}'
+    assert llm.for_step("titles").chat("sys", "title") == '{"ok": true}'
+
+    summary = llm.get_usage_summary()
+    assert summary["calls"] == 2
+    assert summary["prompt_tokens"] == 240
+    assert summary["completion_tokens"] == 90
+    assert summary["total_tokens"] == 330
+    assert summary["total_latency_sec"] >= 0.0
+    assert "openrouter/deepseek/deepseek-v4.1-flash-1017" in summary["by_provider"]

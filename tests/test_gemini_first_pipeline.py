@@ -421,3 +421,71 @@ def test_parse_highlights_json_deduplicates_title_reason_and_keeps_metadata(tmp_
     assert entries[0]["category"] == "these"
     assert entries[0]["topic"] == "Mut"
     assert entries[0]["confidence"] == pytest.approx(0.92)
+
+
+def test_cut_clips_batch_cuts_multiple_clips_in_one_call_and_validates_cues():
+    from core.schemas import BatchClipCutResult
+
+    subs = _make_subs(
+        [
+            (10.0, 18.0, "Clip eins startet."),
+            (18.5, 32.0, "Clip eins Pointe!"),
+            (100.0, 110.0, "Clip zwei startet."),
+            (110.5, 124.0, "Clip zwei Pointe!"),
+        ]
+    )
+    calls = []
+
+    class FakeBatchCutter:
+        is_cloud_llm = True
+        provider = "openrouter"
+
+        def chat_json(self, sys_p, user_p, **kwargs):
+            calls.append(user_p)
+            return BatchClipCutResult(
+                cuts=[
+                    {"id": 1, "start": "00:00:10.000", "end": "00:00:32.000", "punchline_role": "closing"},
+                    {"id": 2, "start": "00:01:40.000", "end": "00:02:04.000", "punchline_role": "closing"},
+                ]
+            ).model_dump_json()
+
+    cands = [
+        {"id": 1, "sec": 10.0, "text": "Clip eins"},
+        {"id": 2, "sec": 100.0, "text": "Clip zwei"},
+    ]
+    cuts = spans_mod.cut_clips_batch(
+        subs,
+        cands,
+        FakeBatchCutter(),
+        min_s=15.0,
+        max_s=32.0,
+        ideal_min_s=20.0,
+        ideal_max_s=28.0,
+    )
+    assert len(calls) == 1
+    assert cuts[1] == (pytest.approx(10.0), pytest.approx(32.0))
+    assert cuts[2] == (pytest.approx(100.0), pytest.approx(124.0))
+
+    # Mit precomputed_cut darf cut_clip_bidirectionally keinen weiteren LLM-Call absetzen
+    class FailIfCalledLLM:
+        is_cloud_llm = True
+        provider = "openrouter"
+
+        def chat_json(self, *a, **kw):
+            raise AssertionError("Einzel-LLM-Call darf bei gültigem precomputed_cut nicht laufen")
+
+    s_out, e_out = spans_mod.cut_clip_bidirectionally(
+        subs,
+        words=[],
+        processor=SubtitleProcessor(),
+        anchor_s=10.0,
+        description="Clip eins",
+        cutting_llm=FailIfCalledLLM(),
+        min_s=15.0,
+        max_s=32.0,
+        ideal_min_s=20.0,
+        ideal_max_s=28.0,
+        media_duration=200.0,
+        precomputed_cut=cuts[1],
+    )
+    assert (s_out, e_out) == (pytest.approx(10.0), pytest.approx(32.0))

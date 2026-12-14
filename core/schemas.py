@@ -84,6 +84,18 @@ class ClipCutResult(BaseModel):
     reason: str = Field(default="", description="Kurze Begründung der Schnittgrenzen")
 
 
+class BatchClipCutItem(BaseModel):
+    id: int = Field(..., ge=1)
+    start: str = Field(..., description="Exakter Start-Zeitstempel aus dem Kontext (HH:MM:SS.mmm)")
+    end: str = Field(..., description="Exakter End-Zeitstempel aus dem Kontext (HH:MM:SS.mmm)")
+    punchline_role: Literal["opening", "middle", "closing"] = Field(default="closing")
+    reason: str = Field(default="")
+
+
+class BatchClipCutResult(BaseModel):
+    cuts: List[BatchClipCutItem] = Field(default_factory=list)
+
+
 class SocialPost(BaseModel):
     headline: str = Field(..., description="Kurze, starke Headline ohne eckige Klammern")
     body: str = Field(..., description="Fließender Post-Text inkl. Abschluss/Hashtags")
