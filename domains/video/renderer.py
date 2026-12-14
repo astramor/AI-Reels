@@ -292,9 +292,11 @@ class FFmpegRenderer:
 
     @staticmethod
     def escape_drawtext(txt: str) -> str:
+        # Keep real '\n' line breaks intact: inside FFmpeg drawtext=text='...',
+        # an escaped '\\n' is unescaped to a literal 'n' instead of a line break.
+        normalized = txt.strip().replace("\r\n", "\n").replace("\r", "\n")
         return (
-            txt.strip()
-            .replace("\\", "\\\\")
+            normalized.replace("\\", "\\\\")
             .replace("'", "\u2019")
             .replace(":", "\\:")
             .replace("%", "\\%")
@@ -302,7 +304,6 @@ class FFmpegRenderer:
             .replace(";", "\\;")
             .replace("[", "\\[")
             .replace("]", "\\]")
-            .replace("\n", "\\n")
         )
 
     @staticmethod
@@ -543,7 +544,7 @@ class FFmpegRenderer:
             )
             draw_cmd = (
                 f"drawtext=text='{txt}':expansion=none:font='Montserrat':fontcolor=white:"
-                f"fontsize={overlay_fontsize}:line_spacing=12:borderw=4:bordercolor=black:"
+                f"fontsize={overlay_fontsize}:line_spacing=12:text_align=C:borderw=4:bordercolor=black:"
                 f"box=1:boxcolor=black@0.55:boxborderw=18:"
                 f"shadowx=2:shadowy=2:shadowcolor=black@0.6:"
                 f"x=(w-text_w)/2:y={overlay_margin_top}"

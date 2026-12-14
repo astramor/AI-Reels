@@ -10,7 +10,7 @@ build_highlight_spans.py (ULTIMATE HYBRID EDITION)
 
 import argparse, os, pathlib, re, json, yaml, difflib, math
 from datetime import datetime
-from typing import Optional
+from typing import Optional, Sequence
 import srt
 from core.time_utils import parse_time_to_seconds, seconds_to_hms, seconds_to_hms_ms, hms_to_seconds
 from core.config import load_dotenv_into_environ
@@ -23,6 +23,7 @@ from core.prompts import (
     BATCH_CUTTER_USER_PROMPT,
     CUTTER_SYSTEM_PROMPT,
     CUTTER_USER_PROMPT,
+    DEFAULT_REEL_HASHTAGS,
     GEMINI_BATCH_SYSTEM_PROMPT,
     GEMINI_BATCH_USER_TEMPLATE,
     GEMINI_PROMPT_CAPTION_FRIDAY,
@@ -628,6 +629,7 @@ def llm_generate_batch_reel_content(
     *,
     title_min: int = 3,
     title_max: int = 6,
+    standard_tags: Sequence[str] = DEFAULT_REEL_HASHTAGS,
 ) -> dict[int, dict]:
     """Generate titles, Monday captions, and Friday captions for ALL finalized clips
     in a single structured cloud batch call using each clip's full spoken transcript.
@@ -693,11 +695,15 @@ def llm_generate_batch_reel_content(
             "reason": reel.reason,
             "monday": {
                 "headline": reel.monday_caption.headline.strip(),
-                "body": reel.monday_caption.body.strip(),
+                "body": ensure_standard_hashtags(
+                    reel.monday_caption.body, standard_tags=standard_tags
+                ),
             },
             "friday": {
                 "headline": reel.friday_caption.headline.strip(),
-                "body": reel.friday_caption.body.strip(),
+                "body": ensure_standard_hashtags(
+                    reel.friday_caption.body, standard_tags=standard_tags
+                ),
             },
         }
     return results
@@ -1035,11 +1041,104 @@ def parse_llm_response(raw_text, default_headline):
     return headline, body.strip()
 
 
-def llm_generate_posts(llm, title, context, next_sunday_info):
+_HASHTAG_TOKEN_RE = re.compile(r"^#[^\s#]+$")
+
+
+def _normalize_hashtags(tags: Sequence[str]) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        for part in str(raw or "").split():
+            tag = part.strip()
+            if not tag:
+                continue
+            if not tag.startswith("#"):
+                tag = f"#{tag}"
+            key = tag.casefold()
+            if key not in seen:
+                seen.add(key)
+                normalized.append(tag)
+    return normalized
+
+
+def resolve_standard_hashtags(config: Optional[dict] = None) -> tuple[str, ...]:
+    """Return configured standard reel hashtags or fall back to DEFAULT_REEL_HASHTAGS."""
+    if isinstance(config, dict):
+        raw = config.get("default_hashtags")
+        if isinstance(raw, str):
+            parsed = _normalize_hashtags([raw])
+            if parsed:
+                return tuple(parsed)
+        elif isinstance(raw, (list, tuple)):
+            parsed = _normalize_hashtags(raw)
+            if parsed:
+                return tuple(parsed)
+    return DEFAULT_REEL_HASHTAGS
+
+
+def ensure_standard_hashtags(
+    body: str,
+    standard_tags: Sequence[str] = DEFAULT_REEL_HASHTAGS,
+) -> str:
+    """Ensure all standard hashtags appear cleanly once at the end of a caption body."""
+    canonical_standard = _normalize_hashtags(standard_tags)
+    if not canonical_standard:
+        return (body or "").strip()
+
+    raw_lines = (body or "").strip().splitlines()
+    trailing_tags: list[str] = []
+
+    idx = len(raw_lines) - 1
+    while idx >= 0:
+        stripped = raw_lines[idx].strip()
+        if not stripped:
+            idx -= 1
+            continue
+        tokens = stripped.split()
+        if tokens and all(_HASHTAG_TOKEN_RE.match(tok) for tok in tokens):
+            trailing_tags = tokens + trailing_tags
+            idx -= 1
+            continue
+        break
+
+    main_text = "\n".join(raw_lines[: idx + 1]).rstrip()
+
+    merged_tags: list[str] = []
+    seen: set[str] = set()
+    for tag in canonical_standard + trailing_tags:
+        clean_tag = tag.strip()
+        if not clean_tag:
+            continue
+        key = clean_tag.casefold()
+        if key not in seen:
+            seen.add(key)
+            merged_tags.append(clean_tag)
+
+    tag_line = " ".join(merged_tags)
+    if not main_text:
+        return tag_line
+    return f"{main_text}\n\n{tag_line}"
+
+
+def llm_generate_posts(
+    llm,
+    title,
+    context,
+    next_sunday_info,
+    standard_tags: Sequence[str] = DEFAULT_REEL_HASHTAGS,
+):
     caption_llm = _step_llm(llm, "captions")
     res = {
-        "monday": {"headline": title, "body": "Link in Bio."},
-        "friday": {"headline": title, "body": "Wir sehen uns Sonntag!"},
+        "monday": {
+            "headline": title,
+            "body": ensure_standard_hashtags("Link in Bio.", standard_tags=standard_tags),
+        },
+        "friday": {
+            "headline": title,
+            "body": ensure_standard_hashtags(
+                "Wir sehen uns Sonntag!", standard_tags=standard_tags
+            ),
+        },
     }
 
     # 1. WEICHE: Den richtigen Prompt anhand des Modells wählen
@@ -1066,7 +1165,10 @@ def llm_generate_posts(llm, title, context, next_sunday_info):
         m_prompt = prompt_monday.format(title=title, context=context)
         m_raw = caption_llm.chat(sys_role_m, m_prompt, temp=0.4)
         h, b = parse_llm_response(m_raw, title)
-        res["monday"] = {"headline": h, "body": b}
+        res["monday"] = {
+            "headline": h,
+            "body": ensure_standard_hashtags(b, standard_tags=standard_tags),
+        }
     except Exception as e:
         print(f"Fehler Monday Gen: {e}")
 
@@ -1081,7 +1183,10 @@ def llm_generate_posts(llm, title, context, next_sunday_info):
         )
         f_raw = caption_llm.chat(sys_role_f, f_prompt, temp=0.3)
         h, b = parse_llm_response(f_raw, title)
-        res["friday"] = {"headline": h, "body": b}
+        res["friday"] = {
+            "headline": h,
+            "body": ensure_standard_hashtags(b, standard_tags=standard_tags),
+        }
     except Exception as e:
         print(f"Fehler Friday Gen: {e}")
 
@@ -1253,6 +1358,7 @@ def run_span_builder(args):
     cutting_llm = _step_llm(llm, "cutting")
     title_min = int(args.title_min) if args.title_min is not None else int(config.get("title_min", 3))
     title_max = int(args.title_max) if args.title_max is not None else int(config.get("title_max", 6))
+    standard_tags = resolve_standard_hashtags(config)
 
     # --- SCHRITT 1: ERST ALLE FINALEN SCHNITTFENSTER BESTIMMEN (kein blindes Titeling) ---
     ideal_min_s = int(
@@ -1419,6 +1525,7 @@ def run_span_builder(args):
             next_sunday,
             title_min=title_min,
             title_max=title_max,
+            standard_tags=standard_tags,
         )
 
     # --- SCHRITT 3: AUSGABE & FALLBACK (Ollama / lokale Modelle) ---
@@ -1431,12 +1538,26 @@ def run_span_builder(args):
         clip_transcript = clip["transcript"] or description
 
         if clip["cached"] is not None:
-            cached_clip = clip["cached"]
+            cached_clip = dict(clip["cached"])
             c_title = str(cached_clip.get("title", "Clip Highlight"))
+            cached_monday = cached_clip.get("monday") or {"headline": c_title, "body": ""}
+            cached_friday = cached_clip.get("friday") or {"headline": c_title, "body": ""}
             posts = {
-                "monday": cached_clip.get("monday", {"headline": c_title, "body": ""}),
-                "friday": cached_clip.get("friday", {"headline": c_title, "body": ""}),
+                "monday": {
+                    "headline": str(cached_monday.get("headline", c_title)),
+                    "body": ensure_standard_hashtags(
+                        str(cached_monday.get("body", "")), standard_tags=standard_tags
+                    ),
+                },
+                "friday": {
+                    "headline": str(cached_friday.get("headline", c_title)),
+                    "body": ensure_standard_hashtags(
+                        str(cached_friday.get("body", "")), standard_tags=standard_tags
+                    ),
+                },
             }
+            cached_clip["monday"] = posts["monday"]
+            cached_clip["friday"] = posts["friday"]
             lines.append(
                 f"- [{seconds_to_hms_ms(start_s)} -> {seconds_to_hms_ms(end_s)}] {c_title}"
             )
@@ -1466,12 +1587,24 @@ def run_span_builder(args):
             else:
                 title = " ".join(clip_transcript.split()[:title_max]) + "."
             posts = {
-                "monday": {"headline": title, "body": ""},
-                "friday": {"headline": title, "body": ""},
+                "monday": {
+                    "headline": title,
+                    "body": ensure_standard_hashtags("", standard_tags=standard_tags),
+                },
+                "friday": {
+                    "headline": title,
+                    "body": ensure_standard_hashtags("", standard_tags=standard_tags),
+                },
             }
             if llm:
                 print(f"   -> Generiere Social Media Posts für Clip {i}...")
-                posts = llm_generate_posts(llm, title, clip_transcript, next_sunday)
+                posts = llm_generate_posts(
+                    llm,
+                    title,
+                    clip_transcript,
+                    next_sunday,
+                    standard_tags=standard_tags,
+                )
 
         lines.append(f"- [{seconds_to_hms_ms(start_s)} -> {seconds_to_hms_ms(end_s)}] {title}")
         span_record = {

@@ -155,6 +155,26 @@ def test_ffmpeg_real_render_with_ass_and_special_char_drawtext(tmp_path):
     assert out_mp4.stat().st_size > 1000
 
 
+def test_escape_drawtext_preserves_real_newlines_and_centers_multiline_titles(tmp_path):
+    escaped = FFmpegRenderer.escape_drawtext("Gewöhn dich nicht an\r\nDunkelheit!")
+    assert escaped == "Gewöhn dich nicht an\nDunkelheit!"
+    assert "\\n" not in escaped
+
+    renderer = FFmpegRenderer()
+    cmd = renderer.build_ffmpeg_cmd(
+        input_video=tmp_path / "in.mp4",
+        start_ts=0.0,
+        duration=5.0,
+        out_file=tmp_path / "out.mp4",
+        overlay_title="Gewöhn dich nicht an\nDunkelheit!",
+        loudnorm=False,
+        blur_bg=False,
+    )
+    joined = " ".join(cmd)
+    assert "drawtext=text='Gewöhn dich nicht an\nDunkelheit!'" in joined
+    assert "text_align=C" in joined
+
+
 def test_shot_preserving_interpolation_and_keyframe_reduction_keep_hard_cuts():
     from domains.vision.tracker import FaceTracker
 

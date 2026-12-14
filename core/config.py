@@ -3,7 +3,7 @@ from pydantic import Field, SecretStr
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Tuple, Type
 import os
 import shutil
 import yaml
@@ -233,6 +233,16 @@ class Settings(BaseSettings):
     title_max: int = Field(default=6, validation_alias="TITLE_MAX")
     end_boundary: str = Field(default="end", validation_alias="END_BOUNDARY")
     end_forward_tol: int = Field(default=2, validation_alias="END_FORWARD_TOL")
+    default_hashtags: List[str] = Field(
+        default_factory=lambda: [
+            "#ChristustreffMering",
+            "#Mering",
+            "#Gottesdienst",
+            "#Gemeinschaft",
+            "#Predigt",
+            "#Alltag",
+        ]
+    )
     render: bool = Field(default=True, validation_alias="RENDER")
     confirm_spans: bool = Field(default=True, validation_alias="CONFIRM_SPANS")
     confirm_subtitles: bool = Field(default=True, validation_alias="CONFIRM_SUBTITLES")

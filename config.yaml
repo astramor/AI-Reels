@@ -36,6 +36,13 @@ title_min: 3
 title_max: 6
 end_boundary: "end"
 end_forward_tol: 2
+default_hashtags:
+  - "#ChristustreffMering"
+  - "#Mering"
+  - "#Gottesdienst"
+  - "#Gemeinschaft"
+  - "#Predigt"
+  - "#Alltag"
 
 # --- Render (Video) ---
 render: true

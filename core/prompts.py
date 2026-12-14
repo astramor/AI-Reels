@@ -261,6 +261,16 @@ GEMINI_BATCH_USER_TEMPLATE = """Hier sind die Clips.
 # 3. SOCIAL MEDIA CAPTIONS (Instagram)
 # ==============================================================================
 
+DEFAULT_REEL_HASHTAGS: tuple[str, ...] = (
+    "#ChristustreffMering",
+    "#Mering",
+    "#Gottesdienst",
+    "#Gemeinschaft",
+    "#Predigt",
+    "#Alltag",
+)
+DEFAULT_REEL_HASHTAGS_TEXT: str = " ".join(DEFAULT_REEL_HASHTAGS)
+
 OLLAMA_PROMPT_CAPTION_MONDAY = """
 Du bist Social Media Manager. Zielgruppe: Menschen, die im Alltag gestresst sind und viel zu tun haben.
 Schreibe einen authentischen Instagram-Post für MONTAGMORGEN.
@@ -278,6 +288,7 @@ AUFGABE:
    - Starte NIEMALS mit Begrüßungen wie "Hey" oder "Hallo". Steig direkt mit dem ersten Satz ins Thema ein.
 3. **CHALLENGE:** Eine konkrete Mini-Aufgabe für heute.
 4. **FRAGE:** Eine offene Frage für die Kommentare.
+5. **HASHTAGS:** Beende den BODY auf einer eigenen Zeile IMMER mit diesen Standard-Hashtags: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere thematisch passende Hashtags anhängen, keine Duplikate).
 
 FORMAT (Strikt - Drucke KEINE eckigen Klammern aus!):
 HEADLINE: Deine Überschrift
@@ -302,6 +313,7 @@ LOGIK & REGELN:
 3. VERBOTEN: Nutze KEINE Floskeln wie "Hey liebe Gemeinde" oder "Hallo". Steig direkt mit dem Video-Gedanken ein!
 4. Nutze das Video als Brücke zur Gottesdienst-Einladung.
 5. ZEITLICHE LOGIK: Der Post erscheint Freitag, der Gottesdienst ist am Sonntag.
+6. HASHTAGS: Beende den Post auf einer eigenen Zeile IMMER mit diesen Standard-Hashtags: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere thematisch passende Hashtags anhängen, keine Duplikate).
 
 FORMAT (Strikt - Halte dich EXAKT an diese Struktur, drucke KEINE eckigen Klammern aus!):
 HEADLINE: Deine Vorfreude-Überschrift
@@ -311,7 +323,7 @@ BODY: Dein Text + Einladung
 🗣️ Predigt: Der Prediger
 ✨ Specials: Die Specials (Nur wenn welche vorhanden sind, sonst weglassen)
 
-[Hier 4-5 passende Hashtags]
+#ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag
 """
 
 GEMINI_PROMPT_CAPTION_MONDAY = """Erstelle einen authentischen, inspirierenden Instagram-Post für Montagmorgen.
@@ -326,11 +338,12 @@ VORGABEN FÜR DEN STIL:
 - DU-FORM: Sprich die Leser konsequent mit "Du" oder "Ihr" an (niemals "Sie").
 - LÄNGE: Der gesamte BODY (ohne Hashtags) muss kompakt zwischen 70 und 110 Wörtern liegen.
 - TONFALL: Warm, klar, menschlich und alltagsnah. VERBOTEN sind LinkedIn-/Business-Coaching-Klischees ("Exzellenz", "Komfortzone", "Magie passiert", "#LeadershipMindset", "KarriereMitSinn") sowie Begrüßungen ("Hey Leute", "Guten Morgen").
-- STRUKTUR: Starker direkter Einstieg -> Brücke zum Wochenstart -> 1 kurze, konkrete Mini-Challenge -> 1 offene Kommentarfrage -> 3–4 passende Hashtags.
+- STRUKTUR: Starker direkter Einstieg -> Brücke zum Wochenstart -> 1 kurze, konkrete Mini-Challenge -> 1 offene Kommentarfrage -> Hashtags auf eigener Zeile.
+- HASHTAGS: Schließe auf einer eigenen Zeile IMMER mit diesen Standard-Hashtags ab: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere thematisch passende Hashtags ergänzen, keine Duplikate).
 
 GIB GENAU DIESES FORMAT AUS (ohne eckige Klammern):
 HEADLINE: Deine starke, kurze Headline mit maximal einem Emoji
-BODY: Dein Text, Challenge, Frage und Hashtags
+BODY: Dein Text, Challenge, Frage und die Standard-Hashtags
 """
 
 GEMINI_PROMPT_CAPTION_FRIDAY = """Verfasse einen herzlichen und authentischen Instagram-Post für Freitagabend. Der Post greift den Video-Gedanken auf und lädt warm und natürlich zum Sonntags-Gottesdienst ein.
@@ -351,10 +364,11 @@ VORGABEN FÜR DEN STIL:
 - Keine abgedroschenen Begrüßungen ("Hallo Gemeinde"). Beginne direkt mit dem Video-Gedanken.
 - Warm, echt und einladend (70–115 Wörter im Haupttext).
 - Präsentiere die Sonntags-Fakten nur dann als Faktenblock, wenn konkrete Angaben vorliegen (keine generischen Platzhalter erfinden).
+- HASHTAGS: Schließe auf einer eigenen Zeile IMMER mit diesen Standard-Hashtags ab: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere thematisch passende Hashtags ergänzen, keine Duplikate).
 
 GIB GENAU DIESES FORMAT AUS (ohne eckige Klammern):
 HEADLINE: Stimmungsvolle Headline
-BODY: Dein Text, die Einladung, ggf. die Fakten und 4–5 passende Hashtags
+BODY: Dein Text, die Einladung, ggf. die Fakten und die Standard-Hashtags
 """
 
 # ==============================================================================
@@ -470,14 +484,14 @@ REGELN FÜR `monday_caption` (Montagmorgen-Impuls):
 1. Konsequent in der "Du"- oder "Ihr"-Form (niemals "Sie").
 2. Kompakte Länge: 70 bis 110 Wörter im `body` (ohne Hashtags).
 3. Nahbarer, warmer, moderner Alltagston – KEIN LinkedIn-Business-Sprech ("Exzellenz", "Komfortzone", "Magie passiert", "#LeadershipMindset") und KEINE Begrüßung ("Guten Morgen", "Hey Leute").
-4. Struktur: Direkter Einstieg -> Bezug zum Wochenstart -> 1 kurze konkrete Mini-Challenge -> 1 offene Frage -> 3–4 passende Hashtags.
+4. Struktur: Direkter Einstieg -> Bezug zum Wochenstart -> 1 kurze konkrete Mini-Challenge -> 1 offene Frage -> am Ende auf eigener Zeile IMMER diese Standard-Hashtags: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere passende Hashtags, keine Duplikate).
 5. Alle {clip_count} Monday-Headlines und Challenges müssen spürbar unterschiedlich sein!
 
 REGELN FÜR `friday_caption` (Freitagabend-Einladung zum Sonntag):
 1. Perfektes, fehlerfreies Deutsch in der "Du"- oder "Ihr"-Form; keine Floskeln ("Hallo Gemeinde").
 2. 70 bis 115 Wörter im Haupttext: greife den konkreten Video-Gedanken auf und leite herzlich zum Sonntag über.
 3. Sonntags-Fakten: Nur wenn in `<sunday_info>` konkrete Daten (`has_real_data: true`) stehen, füge einen übersichtlichen Faktenblock (Wann, Predigt, Thema, Specials) hinzu. Wenn `has_real_data: false`, lade herzlich und natürlich ohne erfundene Platzhalter ("Unser Team") ein.
-4. Schließe mit 4–5 passenden Hashtags ab."""
+4. Schließe am Ende auf eigener Zeile IMMER mit diesen Standard-Hashtags ab: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere passende Hashtags, keine Duplikate)."""
 
 BATCH_CONTENT_USER_PROMPT = """Erstelle für alle {clip_count} finalen Clips Titel, Monday-Caption und Friday-Caption in einem konsistenten, abwechslungsreichen Paket.
 
