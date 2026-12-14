@@ -170,3 +170,25 @@ def test_generate_review_preview_html_escapes_and_renders_spans(tmp_path):
     assert "Mut zur &lt;Stille&gt;!" in html_text
     assert "(35.0s)" in html_text
     assert "KARAOKE SUBTITLE ZONE" in html_text
+
+
+def test_generate_review_preview_html_has_interactive_export_and_escapes_script_tag(tmp_path):
+    spans = [
+        {
+            "start": "00:00:10.000",
+            "end": "00:00:30.000",
+            "title": "Test </script><img src=x>",
+            "monday": {"headline": "Mo", "body": "Text"},
+            "friday": {"headline": "Fr", "body": "Text"},
+        }
+    ]
+    out_html = tmp_path / "preview.html"
+    generate_review_preview_html(spans, out_html)
+    html_text = out_html.read_text(encoding="utf-8")
+
+    assert 'id="btn-export-json"' in html_text
+    assert 'id="btn-export-md"' in html_text
+    assert 'data-field="enabled"' in html_text
+    assert 'data-field="title"' in html_text
+    assert "<\\/script>" in html_text
+    assert "Test </script>" not in html_text

@@ -150,10 +150,17 @@ def generate_review_preview_html(
     out_html: Path,
     title: str = "Reel Review Preview",
 ) -> Path:
-    """Generate a self-contained static HTML review dashboard for human-in-the-loop QA."""
+    """Generate a self-contained interactive HTML review dashboard for human-in-the-loop QA.
+
+    Supports live editing of clip titles, start/end timestamps, and Monday/Friday
+    captions, toggling individual clips, and one-click client-side export of
+    ``reel_spans.json`` and ``reels_content.md`` (works offline via ``file://``).
+    """
     cards: List[str] = []
+    initial_payload: List[Dict[str, Any]] = []
     for idx, span in enumerate(spans, 1):
-        clip_title = html.escape(str(span.get("title", f"Clip {idx}")))
+        raw_title = str(span.get("title", f"Clip {idx}"))
+        clip_title = html.escape(raw_title)
         start_raw = str(span.get("start", "00:00:00"))
         end_raw = str(span.get("end", "00:00:00"))
         dur_sec = max(
@@ -161,35 +168,62 @@ def generate_review_preview_html(
         )
         monday = span.get("monday") or {}
         friday = span.get("friday") or {}
-        m_head = html.escape(str(monday.get("headline", "")))
-        m_body = html.escape(str(monday.get("body", "")))
-        f_head = html.escape(str(friday.get("headline", "")))
-        f_body = html.escape(str(friday.get("body", "")))
+        m_head_raw = str(monday.get("headline", ""))
+        m_body_raw = str(monday.get("body", ""))
+        f_head_raw = str(friday.get("headline", ""))
+        f_body_raw = str(friday.get("body", ""))
+        m_head = html.escape(m_head_raw)
+        m_body = html.escape(m_body_raw)
+        f_head = html.escape(f_head_raw)
+        f_body = html.escape(f_body_raw)
+
+        initial_payload.append(
+            {
+                "enabled": True,
+                "start": start_raw,
+                "end": end_raw,
+                "title": raw_title,
+                "monday": {"headline": m_head_raw, "body": m_body_raw},
+                "friday": {"headline": f_head_raw, "body": f_body_raw},
+                "finalized": bool(span.get("finalized", True)),
+            }
+        )
 
         cards.append(
             f"""
-            <article class="card">
-              <div class="mockup">
-                <div class="safe-title">{clip_title}</div>
+            <article class="card" data-index="{idx - 1}">
+              <div class="mockup" aria-label="9:16 Safe-Zone Vorschau">
+                <div class="safe-title" data-preview-title>{clip_title}</div>
+                <div class="safe-icons">♥<br/>💬<br/>↗</div>
                 <div class="safe-sub">KARAOKE SUBTITLE ZONE</div>
               </div>
               <div class="meta">
-                <h2>Reel {idx}: {clip_title}</h2>
-                <p class="timing">{html.escape(start_raw)} &rarr; {html.escape(end_raw)} ({dur_sec:.1f}s)</p>
+                <div class="card-header">
+                  <h2>Reel {idx}: <span data-heading-title>{clip_title}</span></h2>
+                  <label class="toggle"><input type="checkbox" data-field="enabled" checked /> Rendern</label>
+                </div>
+                <p class="timing" data-timing-summary>{html.escape(start_raw)} &rarr; {html.escape(end_raw)} ({dur_sec:.1f}s)</p>
+                <div class="edit-row">
+                  <label>Titel<input type="text" data-field="title" value="{clip_title}" /></label>
+                  <label>Start<input type="text" data-field="start" value="{html.escape(start_raw)}" /></label>
+                  <label>Ende<input type="text" data-field="end" value="{html.escape(end_raw)}" /></label>
+                </div>
                 <div class="caption-box">
                   <h3>Monday</h3>
-                  <p><strong>{m_head}</strong></p>
-                  <pre>{m_body}</pre>
+                  <input type="text" data-field="monday.headline" value="{m_head}" placeholder="Headline" />
+                  <textarea rows="4" data-field="monday.body">{m_body}</textarea>
                 </div>
                 <div class="caption-box">
                   <h3>Friday</h3>
-                  <p><strong>{f_head}</strong></p>
-                  <pre>{f_body}</pre>
+                  <input type="text" data-field="friday.headline" value="{f_head}" placeholder="Headline" />
+                  <textarea rows="4" data-field="friday.body">{f_body}</textarea>
                 </div>
               </div>
             </article>
             """
         )
+
+    safe_json_blob = json.dumps(initial_payload, ensure_ascii=False).replace("</", "<\\/")
 
     doc = f"""<!DOCTYPE html>
 <html lang="de">
@@ -198,23 +232,139 @@ def generate_review_preview_html(
   <title>{html.escape(title)}</title>
   <style>
     body {{ font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 24px; }}
-    h1 {{ margin-bottom: 16px; }}
+    .topbar {{ display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }}
+    h1 {{ margin: 0; font-size: 22px; }}
+    .actions {{ display: flex; flex-wrap: wrap; gap: 8px; }}
+    button {{ background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; font-weight: 600; cursor: pointer; }}
+    button.secondary {{ background: #334155; }}
+    button:hover {{ filter: brightness(1.1); }}
+    .status {{ font-size: 13px; color: #38bdf8; min-height: 18px; margin-bottom: 12px; }}
     .grid {{ display: grid; gap: 20px; }}
-    .card {{ display: flex; gap: 20px; background: #1e293b; border-radius: 12px; padding: 16px; flex-wrap: wrap; }}
-    .mockup {{ width: 180px; height: 320px; background: linear-gradient(180deg, #334155, #0f172a); border-radius: 10px; position: relative; flex-shrink: 0; border: 1px solid #475569; }}
-    .safe-title {{ position: absolute; top: 24px; left: 10px; right: 10px; text-align: center; font-weight: 700; font-size: 13px; color: #fff; text-shadow: 0 1px 3px #000; }}
-    .safe-sub {{ position: absolute; bottom: 42px; left: 10px; right: 10px; text-align: center; font-weight: 700; font-size: 11px; color: #facc15; background: rgba(0,0,0,0.45); padding: 4px; border-radius: 4px; }}
+    .card {{ display: flex; gap: 20px; background: #1e293b; border-radius: 12px; padding: 16px; flex-wrap: wrap; border: 1px solid #334155; }}
+    .card.disabled {{ opacity: 0.45; }}
+    .card-header {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; }}
+    .card-header h2 {{ margin: 0; font-size: 18px; }}
+    .toggle {{ font-size: 13px; color: #cbd5e1; display: flex; align-items: center; gap: 6px; cursor: pointer; }}
+    .mockup {{ width: 180px; height: 320px; background: linear-gradient(180deg, #334155, #0f172a); border-radius: 10px; position: relative; flex-shrink: 0; border: 1px solid #475569; overflow: hidden; }}
+    .safe-title {{ position: absolute; top: 30px; left: 14px; right: 14px; text-align: center; font-weight: 700; font-size: 12px; color: #fff; background: rgba(0,0,0,0.55); padding: 5px 6px; border-radius: 6px; }}
+    .safe-icons {{ position: absolute; right: 6px; bottom: 86px; text-align: center; font-size: 12px; color: rgba(255,255,255,0.55); line-height: 1.6; }}
+    .safe-sub {{ position: absolute; bottom: 72px; left: 18px; right: 26px; text-align: center; font-weight: 700; font-size: 10px; color: #facc15; background: rgba(0,0,0,0.5); padding: 4px; border-radius: 4px; }}
     .meta {{ flex: 1; min-width: 280px; }}
-    .timing {{ color: #94a3b8; font-family: monospace; }}
-    .caption-box {{ background: #0f172a; border-radius: 8px; padding: 10px; margin-top: 10px; }}
-    pre {{ white-space: pre-wrap; font-family: inherit; margin: 4px 0 0; color: #cbd5e1; }}
+    .timing {{ color: #94a3b8; font-family: monospace; margin: 6px 0 10px; }}
+    .edit-row {{ display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 8px; margin-bottom: 10px; }}
+    .edit-row label {{ display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #94a3b8; }}
+    input[type="text"], textarea {{ width: 100%; box-sizing: border-box; background: #0f172a; color: #e2e8f0; border: 1px solid #475569; border-radius: 6px; padding: 6px 8px; font-family: inherit; font-size: 13px; }}
+    .caption-box {{ background: #0f172a; border-radius: 8px; padding: 10px; margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }}
+    .caption-box h3 {{ margin: 0; font-size: 13px; color: #94a3b8; }}
   </style>
 </head>
 <body>
-  <h1>{html.escape(title)} ({len(spans)} Clips)</h1>
+  <header class="topbar">
+    <h1>{html.escape(title)} ({len(spans)} Clips)</h1>
+    <div class="actions">
+      <button type="button" id="btn-export-json">reel_spans.json exportieren</button>
+      <button type="button" id="btn-export-md" class="secondary">reels_content.md exportieren</button>
+      <button type="button" id="btn-copy-json" class="secondary">JSON kopieren</button>
+    </div>
+  </header>
+  <div class="status" id="export-status"></div>
   <section class="grid">
     {"".join(cards)}
   </section>
+  <script id="initial-spans" type="application/json">{safe_json_blob}</script>
+  <script>
+    (function () {{
+      const state = JSON.parse(document.getElementById("initial-spans").textContent || "[]");
+      const statusEl = document.getElementById("export-status");
+
+      function parseSec(val) {{
+        const parts = String(val || "").trim().replace(",", ".").split(":").map(Number);
+        if (parts.some((n) => !Number.isFinite(n))) return 0;
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        return parts[0] || 0;
+      }}
+
+      function buildExportSpans() {{
+        return state
+          .filter((item) => item.enabled)
+          .map(({{ enabled, ...rest }}) => ({{ ...rest, finalized: true }}));
+      }}
+
+      function buildExportMarkdown() {{
+        return buildExportSpans()
+          .map((item, i) => [
+            `### Reel ${{i + 1}}: ${{item.title}}`,
+            `**Clip:** ${{item.start}} - ${{item.end}}`,
+            "",
+            "#### 🗓️ MONDAY",
+            `**Headline:** ${{item.monday.headline}}`,
+            "",
+            item.monday.body,
+            "",
+            "#### ⛪ FRIDAY",
+            `**Headline:** ${{item.friday.headline}}`,
+            "",
+            item.friday.body,
+            "",
+            "---",
+          ].join("\\n"))
+          .join("\\n\\n");
+      }}
+
+      function downloadFile(filename, content, mime) {{
+        const blob = new Blob([content], {{ type: mime }});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(url);
+        statusEl.textContent = `${{filename}} exportiert (${{buildExportSpans().length}} aktive Clips).`;
+      }}
+
+      document.querySelectorAll(".card").forEach((card) => {{
+        const idx = Number(card.dataset.index);
+        card.addEventListener("input", (ev) => {{
+          const target = ev.target;
+          const field = target.dataset.field;
+          if (!field || !state[idx]) return;
+          if (field === "enabled") {{
+            state[idx].enabled = Boolean(target.checked);
+            card.classList.toggle("disabled", !state[idx].enabled);
+          }} else if (field.includes(".")) {{
+            const [group, key] = field.split(".");
+            state[idx][group][key] = target.value;
+          }} else {{
+            state[idx][field] = target.value;
+            if (field === "title") {{
+              card.querySelector("[data-preview-title]").textContent = target.value;
+              card.querySelector("[data-heading-title]").textContent = target.value;
+            }}
+            if (field === "start" || field === "end") {{
+              const dur = Math.max(0, parseSec(state[idx].end) - parseSec(state[idx].start));
+              card.querySelector("[data-timing-summary]").textContent =
+                `${{state[idx].start}} -> ${{state[idx].end}} (${{dur.toFixed(1)}}s)`;
+            }}
+          }}
+        }});
+      }});
+
+      document.getElementById("btn-export-json").addEventListener("click", () => {{
+        downloadFile("reel_spans.json", JSON.stringify(buildExportSpans(), null, 2), "application/json;charset=utf-8");
+      }});
+      document.getElementById("btn-export-md").addEventListener("click", () => {{
+        downloadFile("reels_content.md", buildExportMarkdown(), "text/markdown;charset=utf-8");
+      }});
+      document.getElementById("btn-copy-json").addEventListener("click", async () => {{
+        const text = JSON.stringify(buildExportSpans(), null, 2);
+        if (navigator.clipboard) {{
+          await navigator.clipboard.writeText(text);
+          statusEl.textContent = `JSON in Zwischenablage kopiert (${{buildExportSpans().length}} aktive Clips).`;
+        }}
+      }});
+    }})();
+  </script>
 </body>
 </html>
 """
