@@ -29,11 +29,13 @@ def test_openrouter_model_and_base_url_resolution():
     "provider,expected",
     [
         ("openrouter", "deepseek/deepseek-v4.1-flash"),
-        ("gemini", "gemini-2.0-flash"),
+        ("gemini", "gemini-3.6-flash"),
         ("ollama", "qwen2.5:14b-instruct-q6_K"),
     ],
 )
-def test_switching_provider_does_not_reuse_llm_model(provider, expected):
+def test_switching_provider_does_not_reuse_llm_model(monkeypatch, provider, expected):
+    for var in ("OPENROUTER_MODEL", "GEMINI_MODEL", "OLLAMA_MODEL", "OPENAI_MODEL", "LLAMA_SERVER_MODEL"):
+        monkeypatch.delenv(var, raising=False)
     llm = UnifiedLLM({"llm_provider": provider, "llm_model": "ds41"})
     assert llm.model == expected
 

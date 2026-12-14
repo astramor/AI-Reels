@@ -93,3 +93,26 @@ def test_no_llm_uses_deterministic_fallback():
 
     assert selected[0]["text"] == "first weak"
     assert selected[1]["text"] == "third"
+
+
+def test_score_weighted_selection_prefers_strong_clips_over_weak_sector_filler():
+    entries = [
+        {"sec": 10.0, "text": "weak sector 0 filler"},
+        {"sec": 120.0, "text": "strong banger 1"},
+        {"sec": 190.0, "text": "strong banger 2"},
+    ]
+    scores = [
+        {"id": 1, "hook_strength": 2, "standalone_clarity": 2, "emotional_or_practical_value": 2},
+        {"id": 2, "hook_strength": 9, "standalone_clarity": 9, "emotional_or_practical_value": 9},
+        {"id": 3, "hook_strength": 8, "standalone_clarity": 9, "emotional_or_practical_value": 8},
+    ]
+
+    selected = balance_highlights_from_data(
+        entries,
+        total_duration=240.0,
+        target_count=2,
+        llm=MockLLM(scores),
+        min_gap_sec=60,
+    )
+
+    assert [e["text"] for e in selected] == ["strong banger 1", "strong banger 2"]

@@ -40,3 +40,19 @@ def test_normalize_hms():
     assert normalize_hms("1:0") == "00:01:00"
     assert normalize_hms(120) == "00:02:00"
     assert normalize_hms(timedelta(minutes=5)) == "00:05:00"
+
+
+def test_seconds_to_hms_ms_handles_minute_and_hour_rollover():
+    assert seconds_to_hms_ms(59.9996) == "00:01:00.000"
+    assert seconds_to_hms_ms(3599.9996) == "01:00:00.000"
+    assert seconds_to_hms_ms(float("nan")) == "00:00:00.000"
+    assert seconds_to_hms_ms(float("inf")) == "00:00:00.000"
+
+
+def test_parse_time_to_seconds_handles_srt_comma_and_non_finite():
+    assert parse_time_to_seconds("00:01:23,450") == pytest.approx(83.45)
+    assert parse_time_to_seconds("  01:02:03,500 ") == pytest.approx(3723.5)
+    assert parse_time_to_seconds("nan") == 0.0
+    assert parse_time_to_seconds("inf") == 0.0
+    assert parse_time_to_seconds(float("nan")) == 0.0
+    assert parse_time_to_seconds(float("inf")) == 0.0

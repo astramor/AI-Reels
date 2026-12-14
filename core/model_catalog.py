@@ -198,8 +198,10 @@ def list_openrouter_models(fetcher: Optional[Any] = None) -> List[Dict[str, Any]
         top_provider = entry.get("top_provider") or {}
         supported_parameters = entry.get("supported_parameters")
         json_mode_supported = None
+        structured_outputs_supported = None
         if isinstance(supported_parameters, list):
             json_mode_supported = "response_format" in supported_parameters
+            structured_outputs_supported = "structured_outputs" in supported_parameters
         models.append(
             {
                 "id": entry.get("id"),
@@ -210,6 +212,7 @@ def list_openrouter_models(fetcher: Optional[Any] = None) -> List[Dict[str, Any]
                 "compatibility": compatibility,
                 "supported_parameters": supported_parameters,
                 "json_mode_supported": json_mode_supported,
+                "structured_outputs_supported": structured_outputs_supported,
                 "prompt_usd_per_million_tokens": _price_per_million(pricing.get("prompt")),
                 "completion_usd_per_million_tokens": _price_per_million(pricing.get("completion")),
                 "max_completion_tokens": top_provider.get("max_completion_tokens"),

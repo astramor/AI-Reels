@@ -8,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from loguru import logger
 import srt
 from core.time_utils import hms_to_seconds, parse_time_to_seconds, seconds_to_hms
-from core.config import settings, SETTINGS_ALIASES
+from core.config import load_dotenv_into_environ, settings, SETTINGS_ALIASES
+from core.llm_client import UnifiedLLM
 from core.span_contract import (
     ClipSpan,
     SpanValidationError,
@@ -17,21 +18,25 @@ from core.span_contract import (
     validate_span,
 )
 from domains.highlights.parser import HighlightParser
-from domains.video.renderer import gpu_semaphore
-from core.commands import run_command, redact_command, ProcessRegistry
+from core.commands import run_command, redact_command, resolve_venv_binary, ProcessRegistry
+from video_highlight_pipeline_smart import run_smart_pipeline
 
 # --- Logging Configuration ---
 LOG_DIR = Path("logs")
-LOG_DIR.mkdir(exist_ok=True)
-logger.remove()  # Standard-Handler entfernen
-logger.add(sys.stderr, level="INFO")  # Konsolenausgabe
-logger.add(
-    LOG_DIR / "reels_{time}.log",
-    rotation="50 MB",
-    retention="10 days",
-    level="INFO",
-    encoding="utf-8"
-)
+
+
+def configure_logging(log_dir: Path = LOG_DIR) -> None:
+    """Konfiguriert Konsolen- und Datei-Logging erst beim CLI-Start (nicht beim Import)."""
+    log_dir.mkdir(exist_ok=True)
+    logger.remove()  # Standard-Handler entfernen
+    logger.add(sys.stderr, level="INFO")  # Konsolenausgabe
+    logger.add(
+        log_dir / "reels_{time}.log",
+        rotation="50 MB",
+        retention="10 days",
+        level="INFO",
+        encoding="utf-8",
+    )
 
 VIDEO_ONLY_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm"}
 AUDIO_ONLY_EXTS = {".mp3", ".wav"}
@@ -50,9 +55,10 @@ def signal_handler(sig, frame):
     sys.exit(0)
 
 
-# Registriere Handler
-signal.signal(signal.SIGINT, signal_handler)
-signal.signal(signal.SIGTERM, signal_handler)
+def register_signal_handlers() -> None:
+    """Registriert SIGINT/SIGTERM-Handler für den CLI-Betrieb."""
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
 
 
 def run(cmd, *, env=None, dry_run=False, cwd=None, timeout=None):
@@ -256,9 +262,21 @@ def find_whisper_srt(out_dir: Path, stem: str, raw_stem: str = None) -> Path:
     return _find_whisper_artifact(out_dir, stem, ".srt", raw_stem=raw_stem)
 
 
+def _sync_render_settings_from_args(args) -> None:
+    """Sync CLI/Namespace render overrides into the shared Pydantic settings."""
+    if args is None:
+        return
+    for key, value in vars(args).items():
+        target = SETTINGS_ALIASES.get(key, key)
+        if hasattr(settings, target) and value not in (None, ""):
+            setattr(settings, target, value)
+
+
 def render_clip(item, vid, reels_out, summ_dir, stem, args):
     """
-    Rendert einen einzelnen Clip asynchron über die Smart-Pipeline.
+    Rendert einen einzelnen Clip direkt in-process über die Smart-Pipeline.
+    Alle CLI-/YAML-Settings (CRF, Preset, Blur-BG, Face-Tracking, Audio, Overlay)
+    bleiben über ``core.config.settings`` erhalten.
     """
     idx = item["idx"]
     current_start = item["start"]
@@ -266,7 +284,14 @@ def render_clip(item, vid, reels_out, summ_dir, stem, args):
     final_srt_arg = item.get("final_srt_arg")
     final_json_arg = item.get("final_json_arg")
 
-    tmp_span_json = summ_dir / f"tmp_span_{idx}.json"
+    if getattr(args, "dry_run", False):
+        logger.info(
+            f"▶ (DRY-RUN) Render Clip {idx:02d}: '{item['title']}' "
+            f"[{current_start:.2f}s -> {current_end:.2f}s] -> {reels_out}"
+        )
+        return None
+
+    tmp_span_json = Path(summ_dir) / f"tmp_span_{idx}.json"
     try:
         payload = {
             "highlights": [
@@ -284,52 +309,23 @@ def render_clip(item, vid, reels_out, summ_dir, stem, args):
             encoding="utf-8",
         )
 
-        cmd = [
-            sys.executable,
-            "video_highlight_pipeline_smart.py",
-            "--video",
-            str(vid),
-            "--spans_json",
-            str(tmp_span_json),
-            "--out_dir",
-            str(reels_out),
-            "--prefix",
-            f"{stem}_{idx:02d}_",
-        ]
-
-        if final_srt_arg:
-            cmd += ["--srt_input", str(final_srt_arg), "--subtitles", str(final_srt_arg)]
-        if final_json_arg:
-            cmd += ["--transcription_json", str(final_json_arg)]
-        if args.music_dir:
-            cmd += ["--music_dir", str(args.music_dir)]
-        if args.nvenc:
-            cmd.append("--nvenc")
-
-        cmd += [
-            "--face-sample-rate",
-            str(args.face_sample_rate),
-            "--face-min-conf",
-            str(args.face_min_conf),
-            "--face-smooth-sec",
-            str(args.face_smooth_sec),
-            "--face-keys",
-            str(args.face_keys),
-            "--face-first-range",
-            str(args.face_first_range),
-            "--face-first-grid",
-            str(args.face_first_grid),
-            "--face-first-steps",
-            str(args.face_first_steps),
-            "--face-first-sample-rate",
-            str(args.face_first_sample_rate),
-        ]
-
         logger.info(f"🎬 Starte Rendering für Clip {idx}: {item['title']}")
-        run(cmd, dry_run=args.dry_run)
+        run_smart_pipeline(
+            video_path=Path(vid),
+            spans_json=tmp_span_json,
+            srt_input=Path(final_srt_arg) if final_srt_arg else None,
+            out_dir=Path(reels_out),
+            transcription_json=Path(final_json_arg) if final_json_arg else None,
+            music_dir=Path(args.music_dir) if getattr(args, "music_dir", None) else None,
+            subtitles=Path(final_srt_arg) if final_srt_arg else None,
+            force_rebuild=bool(getattr(args, "force", False)),
+            prefix=f"{stem}_",
+            clip_index=idx,
+        )
         logger.info(f"✅ Clip {idx} erfolgreich gerendert.")
     except Exception as e:
-        logger.info(f"❌ Fehler beim Rendern von Clip {idx}: {e}")
+        logger.error(f"❌ Fehler beim Rendern von Clip {idx}: {e}")
+        raise
     finally:
         if tmp_span_json.exists():
             tmp_span_json.unlink()
@@ -414,21 +410,25 @@ def setup_argparse(defaults):
     ap.add_argument("--summarizer-preset", default="reel")
     ap.add_argument("--summarizer-timeout", type=int, default=900)
     ap.add_argument("--strict-snap-tol", type=int, default=8)
-    ap.add_argument("--min-gap-sec", type=int, default=12)
-    ap.add_argument("--max-highlights", type=int, default=12)
+    ap.add_argument("--min-gap-sec", type=int, default=75)
+    ap.add_argument("--max-highlights", type=int, default=10)
     ap.add_argument("--sermon-start")
     ap.add_argument("--sermon-end")
     ap.add_argument("--auto-sermon", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--verify-sermon-bounds", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--min-sermon-minutes", type=int, default=10)
     ap.add_argument("--fix-spelling", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--spelling-mode", choices=("off", "clips", "sermon"), default=None)
 
     ap.add_argument("--build-spans", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--spans-script", default="build_highlight_spans.py")
     ap.add_argument("--target-count", type=int, default=6)
     ap.add_argument("--span-min", type=int, default=15)
-    ap.add_argument("--span-max", type=int, default=30)
+    ap.add_argument("--span-max", type=int, default=32)
+    ap.add_argument("--span-target-min", type=int, default=20)
+    ap.add_argument("--span-target-max", type=int, default=28)
     ap.add_argument("--title-min", type=int, default=3)
-    ap.add_argument("--title-max", type=int, default=10)
+    ap.add_argument("--title-max", type=int, default=6)
     ap.add_argument("--end-boundary", default="end")
     ap.add_argument("--end-forward-tol", type=int, default=2)
     ap.add_argument("--llm-titles", action=argparse.BooleanOptionalAction, default=False)
@@ -436,9 +436,18 @@ def setup_argparse(defaults):
 
     ap.add_argument("--llm-model", default=None)
     ap.add_argument("--llm-provider", default=None)
+    ap.add_argument("--llm-fallback-provider", default=None)
     ap.add_argument("--gemini-api-key", default=None)
     ap.add_argument("--openrouter-api-key", default=None)
+    ap.add_argument("--openai-api-key", default=None)
     ap.add_argument("--gemini-model", default=None)
+    ap.add_argument("--openai-base-url", default=None)
+    ap.add_argument("--openrouter-base-url", default=None)
+    ap.add_argument("--ollama-host", default=None)
+    ap.add_argument("--title-model", default=None)
+    ap.add_argument("--scoring-model", default=None)
+    ap.add_argument("--cutting-model", default=None)
+    ap.add_argument("--caption-model", default=None)
 
     ap.add_argument("--render", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--confirm-spans", action=argparse.BooleanOptionalAction, default=False)
@@ -498,7 +507,7 @@ def setup_argparse(defaults):
 def execute_transcription(vid, stem, out_whisper_dir, args):
     logger.info("Starte WhisperX...")
     w_cmd = [
-        "whisperx",
+        resolve_venv_binary("whisperx"),
         str(vid),
         "--model",
         settings.whisper_model,
@@ -535,6 +544,25 @@ def execute_transcription(vid, stem, out_whisper_dir, args):
     run(w_cmd, env=env, dry_run=args.dry_run)
 
 
+def _build_llm_subprocess_env(args) -> dict:
+    """Build subprocess environment with isolated LLM credentials and endpoints."""
+    sub_env = os.environ.copy()
+    env_map = (
+        ("gemini_api_key", "GEMINI_API_KEY"),
+        ("openrouter_api_key", "OPENROUTER_API_KEY"),
+        ("openai_api_key", "OPENAI_API_KEY"),
+        ("openai_base_url", "OPENAI_BASE_URL"),
+        ("openrouter_base_url", "OPENROUTER_BASE_URL"),
+        ("ollama_host", "OLLAMA_HOST"),
+        ("llm_fallback_provider", "LLM_FALLBACK_PROVIDER"),
+    )
+    for attr, env_name in env_map:
+        val = getattr(args, attr, None)
+        if val:
+            sub_env[env_name] = str(val)
+    return sub_env
+
+
 def execute_summarizer(srt_file, summ_dir, predigt_srt, defaults, args):
     if (
         not isinstance(args.max_highlights, int)
@@ -564,11 +592,9 @@ def execute_summarizer(srt_file, summ_dir, predigt_srt, defaults, args):
         ]
     if args.llm_provider:
         s_cmd += ["--llm-provider", args.llm_provider]
-    sub_env = os.environ.copy()
-    if getattr(args, "gemini_api_key", None):
-        sub_env["GEMINI_API_KEY"] = args.gemini_api_key
-    if getattr(args, "openrouter_api_key", None):
-        sub_env["OPENROUTER_API_KEY"] = args.openrouter_api_key
+    sub_env = _build_llm_subprocess_env(args)
+    if getattr(args, "config", None):
+        s_cmd += ["--config", str(args.config)]
 
     provider = (args.llm_provider or settings.llm_provider).lower()
     if provider in ("gemini", "gemini-api") and args.gemini_model:
@@ -590,6 +616,8 @@ def execute_summarizer(srt_file, summ_dir, predigt_srt, defaults, args):
     summarizer_timeout = getattr(args, "summarizer_timeout", None)
     if summarizer_timeout:
         s_cmd += ["--timeout", str(summarizer_timeout)]
+    if getattr(args, "force", False):
+        s_cmd.append("--force")
     run(s_cmd, env=sub_env, dry_run=args.dry_run, timeout=summarizer_timeout)
 
 
@@ -619,17 +647,30 @@ def execute_span_builder(hl_md, predigt_srt, spans_md, spans_json, args, transcr
     ]
     if getattr(args, "min_gap_sec", None) is not None:
         b_cmd += ["--min-gap-sec", str(args.min_gap_sec)]
+    if getattr(args, "span_target_min", None) is not None:
+        b_cmd += ["--span-target-min", str(args.span_target_min)]
+    if getattr(args, "span_target_max", None) is not None:
+        b_cmd += ["--span-target-max", str(args.span_target_max)]
+    if getattr(args, "spelling_mode", None) is not None:
+        b_cmd += ["--spelling-mode", str(args.spelling_mode)]
     if getattr(args, "llm_provider", None):
         b_cmd += ["--llm-provider", args.llm_provider]
     if getattr(args, "llm_model", None):
         b_cmd += ["--llm-model", args.llm_model]
     if getattr(args, "gemini_model", None):
         b_cmd += ["--gemini-model", args.gemini_model]
-    sub_env = os.environ.copy()
-    if getattr(args, "gemini_api_key", None):
-        sub_env["GEMINI_API_KEY"] = args.gemini_api_key
-    if getattr(args, "openrouter_api_key", None):
-        sub_env["OPENROUTER_API_KEY"] = args.openrouter_api_key
+    sub_env = _build_llm_subprocess_env(args)
+    if getattr(args, "config", None):
+        b_cmd += ["--config", str(args.config)]
+    for step_flag, attr in (
+        ("--title-model", "title_model"),
+        ("--scoring-model", "scoring_model"),
+        ("--cutting-model", "cutting_model"),
+        ("--caption-model", "caption_model"),
+    ):
+        val = getattr(args, attr, None)
+        if val:
+            b_cmd += [step_flag, str(val)]
     if transcription_json and Path(transcription_json).exists():
         b_cmd += ["--transcription-json", str(transcription_json)]
     if args.llm_titles:
@@ -638,10 +679,17 @@ def execute_span_builder(hl_md, predigt_srt, spans_md, spans_json, args, transcr
         b_cmd.append("--no-llm")
     if args.church_yaml:
         b_cmd += ["--church-yaml", str(args.church_yaml)]
+    if getattr(args, "force", False):
+        b_cmd.append("--force")
     run(b_cmd, env=sub_env, dry_run=args.dry_run)
 
 
 def execute_render_orchestration(vid, stem, summ_dir, json_file, predigt_srt, spans_json, out_reels, args):
+    corrected_json = summ_dir / "transcription_corrected.json"
+    if corrected_json.exists():
+        logger.info(f"✍️  Nutze korrigierte Wort-JSON für Karaoke: {corrected_json.name}")
+        json_file = corrected_json
+
     try:
         spans_content = parse_spans_json(spans_json)
     except SpanValidationError as e:
@@ -760,21 +808,28 @@ def execute_render_orchestration(vid, stem, summ_dir, json_file, predigt_srt, sp
         item["final_srt_arg"] = final_srt_arg
         item["final_json_arg"] = final_json_arg
 
-    logger.info(f"🚀 Starte paralleles Rendering (Max Parallel: {settings.max_parallel_renders})...")
-    
-    # Da render_clip hier Subprozesse startet, nutzen wir den globalen gpu_semaphore
-    def render_with_semaphore(item, vid, reels_out, summ_dir, stem, args):
-        with gpu_semaphore:
-            render_clip(item, vid, reels_out, summ_dir, stem, args)
+    # Sync CLI/Namespace render settings once before parallel worker threads start.
+    _sync_render_settings_from_args(args)
 
+    logger.info(f"🚀 Starte paralleles Rendering (Max Parallel: {settings.max_parallel_renders})...")
+
+    # Parallelität über ThreadPoolExecutor; GPU-Semaphore wird in domains/video/renderer.py gehalten
+    # (kein doppeltes Acquire im selben Thread -> kein Deadlock).
+    failed_clips = []
     try:
         with ThreadPoolExecutor(max_workers=settings.max_parallel_renders) as executor:
-            futures = [
-                executor.submit(render_with_semaphore, item, vid, reels_out, summ_dir, stem, args)
+            future_to_idx = {
+                executor.submit(render_clip, item, vid, reels_out, summ_dir, stem, args): item["idx"]
                 for item in render_queue
-            ]
-            for future in futures:
-                future.result() # Warten auf Abschluss und Fehler abfangen
+            }
+            for future, clip_idx in future_to_idx.items():
+                try:
+                    future.result()
+                except Exception as exc:
+                    failed_clips.append((clip_idx, str(exc)))
+                    logger.error(f"❌ Clip {clip_idx} endgültig fehlgeschlagen: {exc}")
+        succeeded = len(render_queue) - len(failed_clips)
+        logger.info(f"🏁 Rendering abgeschlossen: {succeeded}/{len(render_queue)} Clips erfolgreich.")
     finally:
         for item in render_queue:
             for temp_key in ("temp_srt", "temp_json"):
@@ -789,6 +844,10 @@ def execute_render_orchestration(vid, stem, summ_dir, json_file, predigt_srt, sp
 
 
 def main():
+    configure_logging()
+    register_signal_handlers()
+    load_dotenv_into_environ()
+
     conf_parser = argparse.ArgumentParser(add_help=False)
     conf_parser.add_argument("--config", default="config.yaml")
     known, _ = conf_parser.parse_known_args()
@@ -807,6 +866,20 @@ def main():
         target = SETTINGS_ALIASES.get(key, key)
         if hasattr(settings, target) and value not in (None, ""):
             setattr(settings, target, value)
+
+    if args.dry_run:
+        preflight = UnifiedLLM.from_settings(settings).preflight_check()
+        logger.info(
+            f"🤖 LLM Preflight: {preflight['provider']} / {preflight['model']} "
+            f"(Endpoint: {preflight['base_url']}, Key: {preflight['api_key_source']})"
+        )
+        for step_name, step_info in preflight.get("steps", {}).items():
+            logger.info(
+                f"   ↳ Step '{step_name}': {step_info['provider']} / {step_info['model']} "
+                f"(Key: {step_info['api_key_source']})"
+            )
+        for err in preflight.get("errors", []):
+            logger.warning(f"⚠️ LLM Config Hinweis: {err}")
 
     if not args.input_dir:
         print("❌ Fehler: 'input_dir' fehlt!")

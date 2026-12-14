@@ -24,7 +24,7 @@ from domains.highlights.parser import HighlightParser, Highlight
 from domains.llm.summarizer import SermonSummarizer
 from domains.video.hardware import detect_available_nvenc_codecs
 from core.config import settings
-from core.commands import run_command
+from core.commands import resolve_venv_binary, run_command
 from core.artifacts import ArtifactManager, save_json
 from core.span_contract import ClipSpan, SpanValidationError, clamp_end_to_max, validate_span
 
@@ -193,6 +193,7 @@ def prepare_render_job(
     music_file: Optional[Path],
     subtitles_path: Optional[Path],
     prefix: Optional[str] = None,
+    skip_existing: bool = False,
 ) -> RenderJob:
     """
     Bereitet einen einzelnen Render-Job vor: Timing, Tracking, Karaoke.
@@ -213,10 +214,23 @@ def prepare_render_job(
             f"Clip '{h.label}' Dauer {dur:.3f}s überschreitet max_window {settings.max_window:.3f}s"
         )
 
-    # 2. Dateinamen & Titel
-    title_text = titleize_label(h.label, 50, 3) if settings.overlay_title else None
+    # 2. Dateinamen & Titel (24 Zeichen/Zeile hält linke/rechte 9:16-Safe-Zones frei)
+    title_text = titleize_label(h.label, 24, 3) if settings.overlay_title else None
     safe_title = re.sub(r"[^a-zA-Z0-9äöüÄÖÜß]+", "_", h.label).strip("_")[:60]
     out_file = out_dir / f"{prefix or settings.prefix}{idx:02d}_{safe_title}.mp4"
+
+    # Crash-Resume: bereits vollständig gerenderte Clips ohne Tracking/Karaoke überspringen
+    if skip_existing and out_file.exists() and out_file.stat().st_size > 0:
+        logger.info(f"⏭️ Clip {idx} existiert bereits, überspringe Vorbereitung: {out_file.name}")
+        return RenderJob(
+            input_video=video_path,
+            start_ts=start_abs,
+            duration=dur,
+            out_file=out_file,
+            job_id=str(idx),
+            kwargs={},
+            skip_existing=True,
+        )
 
     # 3. Karaoke-Generierung (oder clip-relatives SRT-Rebasing als Fallback)
     ass_file = None
@@ -224,7 +238,7 @@ def prepare_render_job(
     if json_path and json_path.exists():
         ass_file = temp_dir_path / f"temp_subs_{idx}.ass"
         logger.info(f"Generiere Karaoke für Clip {idx} ({start_abs:.2f}s - {start_abs + dur:.2f}s)...")
-        m_v = 280 if settings.blur_bg else 250
+        m_v = 480 if settings.blur_bg else 440
         sub_processor.generate_karaoke_ass(json_path, start_abs, dur, ass_file, margin_v=m_v)
         if not ass_file.exists():
             ass_file = None
@@ -282,25 +296,20 @@ def prepare_render_job(
             if settings.face_track and track and len([p for p in track if p[0] > 0]) < 4:
                 track = []
 
-            if settings.face_track and start_center and track:
-                cx0, cy0 = start_center
-                snap_r = 220
-                track = [(t, x, y) for (t, x, y) in track if ((x - cx0) ** 2 + (y - cy0) ** 2) ** 0.5 <= snap_r]
-
         if track and settings.face_track:
-            # 2. Weichere Glättung und größere Deadzone gegen Micro-Jitter
+            # 2. Shot-aware Glättung mit FPS-normierter face_smooth_sec-Anbindung
             track = tracker.smooth_track(
-                track, 
-                window_length=51,  # Größeres Fenster: Macht die Kamerabewegung träger und flüssiger
-                polyorder=2,       # Grad 2: Verhindert "Überschwingen" bei schnellen Bewegungen
-                deadzone_px=80.0   # Verdoppelt: Ignoriert das permanente Zittern der Bounding Box
+                track,
+                window_length=51,
+                polyorder=2,
+                deadzone_px=80.0,
+                smooth_sec=settings.face_smooth_sec,
             )
-            
-            # 2.5 Lückenlose Interpolation für FFmpeg (verhindert Mikroruckler)
+
+            # 2.5 Shot-erhaltende Interpolation (bewahrt 10ms-Kameraschnitt-Stufen)
             track = tracker.interpolate_track_to_fps(track, target_fps=5.0)
 
-            # 2.6 Keyframe-Reduktion direkt nach dem Smoothing/Interpolieren,
-            # damit der FFmpeg-Crop-Filtergraph nicht unnötig lang wird.
+            # 2.6 Shot-erhaltende Keyframe-Reduktion für kompakte FFmpeg-Filtergraphen
             if settings.face_keys > 0:
                 track = tracker.reduce_keyframes(track, max_keys=settings.face_keys)
 
@@ -350,7 +359,8 @@ def prepare_render_job(
         duration=dur,
         out_file=out_file,
         job_id=str(idx),
-        kwargs=kwargs
+        kwargs=kwargs,
+        skip_existing=skip_existing,
     )
 
 # ==============================================================================
@@ -367,6 +377,7 @@ def run_smart_pipeline(
     subtitles: Optional[Path] = None,
     force_rebuild: bool = False,
     prefix: Optional[str] = None,
+    clip_index: Optional[int] = None,
 ):
     """
     Setup der Pipeline: Validierung, Highlight-Generierung, Instanziierung der Domänen.
@@ -374,9 +385,16 @@ def run_smart_pipeline(
     video = video_path.resolve()
     base_out_dir = (out_dir or settings.out_dir).resolve()
     ensure_outdir(base_out_dir)
-    
+
     # --- ARTIFACT MANAGER INITIALISIEREN ---
-    am = ArtifactManager(base_work_dir=base_out_dir / "work", video_path=video, force_rebuild=force_rebuild)
+    # Bei parallelen Einzel-Clip-Aufrufen (clip_index gesetzt) eigenes Work-Unterverzeichnis nutzen,
+    # damit keine Race-Conditions auf render_plan.json / metadata.json / pipeline.log entstehen.
+    work_root = (
+        base_out_dir / "work" / f"clip_{clip_index:02d}"
+        if clip_index is not None
+        else base_out_dir / "work"
+    )
+    am = ArtifactManager(base_work_dir=work_root, video_path=video, force_rebuild=force_rebuild)
     am.log_step("Pipeline Initialization", "START", details=f"Video: {video.name}")
 
     # --- HARDWARE FALLBACK ---
@@ -396,7 +414,7 @@ def run_smart_pipeline(
         logger.info(f"🎙️ Starte WhisperX für {video.name}...")
         t_start = time.time()
         whisper_cmd = [
-            "whisperx", str(video),
+            resolve_venv_binary("whisperx"), str(video),
             "--model", settings.whisper_model,
             "--output_dir", str(am.work_dir),
             "--device", settings.whisper_device,
@@ -450,13 +468,6 @@ def run_smart_pipeline(
         am.log_step("LLM Highlights", "SUCCESS", duration_sec=time.time() - t_start)
     else:
         am.log_step("LLM Highlights", "SKIPPED", details="Artifact already exists")
-        # Falls summarizer nicht benötigt wird, trotzdem versuchen zu entladen (Sicherheit)
-        try:
-            temp_sum = SermonSummarizer(settings)
-            temp_sum.unload()
-            del temp_sum
-        except:
-            pass
 
     # 2. Parser & Daten laden
     hl_parser = HighlightParser()
@@ -537,9 +548,10 @@ def run_smart_pipeline(
         
         # Phase 1: Vorbereitung (Tracking etc.) - Sequentiell, da Tracking auch GPU nutzt
         logger.info("🎬 Bereite Render-Jobs vor (Tracking & Analyse)...")
-        for idx, h in enumerate(marks, start=1):
+        for local_idx, h in enumerate(marks, start=1):
+            job_idx = clip_index if (clip_index is not None and len(marks) == 1) else local_idx
             job = prepare_render_job(
-                idx=idx,
+                idx=job_idx,
                 h=h,
                 video_path=video,
                 out_dir=base_out_dir,
@@ -555,14 +567,25 @@ def run_smart_pipeline(
                 music_file=music_file,
                 subtitles_path=subtitles,
                 prefix=prefix,
+                skip_existing=not force_rebuild,
             )
             render_jobs.append(job)
             
         # Phase 2: Batch Rendering - Parallel mit GPU-Semaphore
         logger.info(f"⚡ Starte paralleles Batch-Rendering für {len(render_jobs)} Clips...")
-        run_batch_render(render_jobs)
-            
-    am.log_step("Video Rendering", "SUCCESS", duration_sec=time.time() - t_start_render, details=f"{len(marks)} clips rendered")
+        rendered_files = run_batch_render(render_jobs)
+        if render_jobs and len(rendered_files) < len(render_jobs):
+            am.log_step(
+                "Video Rendering",
+                "FAILED",
+                duration_sec=time.time() - t_start_render,
+                details=f"{len(rendered_files)}/{len(render_jobs)} clips rendered",
+            )
+            raise RuntimeError(
+                f"Rendering fehlgeschlagen: nur {len(rendered_files)}/{len(render_jobs)} Clips erfolgreich gerendert."
+            )
+
+    am.log_step("Video Rendering", "SUCCESS", duration_sec=time.time() - t_start_render, details=f"{len(rendered_files)} clips rendered")
 
 if __name__ == "__main__":
     # Fallback-Aufruf für Kompatibilität
@@ -577,7 +600,11 @@ if __name__ == "__main__":
     p.add_argument("--music_dir")
     p.add_argument("--subtitles")
     p.add_argument("--prefix")
+    p.add_argument("--config", default=None)
+    p.add_argument("--force", action="store_true")
     p.add_argument("--nvenc", action="store_true")
+    p.add_argument("--blur-bg", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--face-track", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--face-sample-rate", type=float)
     p.add_argument("--face-min-conf", type=float)
     p.add_argument("--face-smooth-sec", type=float)
@@ -588,6 +615,15 @@ if __name__ == "__main__":
     p.add_argument("--face-first-sample-rate", type=float)
     args = p.parse_args()
 
+    if args.config:
+        from core.config import load_yaml_defaults
+
+        cfg_path = Path(args.config)
+        if cfg_path.exists():
+            for k, v in load_yaml_defaults(cfg_path).items():
+                if hasattr(settings, k) and v not in (None, ""):
+                    setattr(settings, k, v)
+
     v_path = Path(args.video)
     o_dir = Path(args.out_dir) if args.out_dir else settings.out_dir
 
@@ -595,6 +631,10 @@ if __name__ == "__main__":
         settings.nvenc = True
     if args.prefix:
         settings.prefix = args.prefix
+    if args.blur_bg is not None:
+        settings.blur_bg = args.blur_bg
+    if args.face_track is not None:
+        settings.face_track = args.face_track
 
     face_overrides = {
         "face_sample_rate": args.face_sample_rate,
@@ -643,5 +683,6 @@ if __name__ == "__main__":
         transcription_json=Path(args.transcription_json) if args.transcription_json else None,
         music_dir=Path(args.music_dir) if args.music_dir else None,
         subtitles=Path(args.subtitles) if args.subtitles else None,
+        force_rebuild=args.force,
         prefix=args.prefix,
     )

@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import json
+import math
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -30,12 +31,16 @@ class FaceTracker:
         return None
 
     def _check_models(self):
-        has_face = (
-            self._resolve_model_path(self.face_detector_model_path) is not None
-            or self._resolve_model_path(self.face_model_path) is not None
-        )
-        has_pose = self._resolve_model_path(self.pose_model_path) is not None
-        if not has_face or not has_pose:
+        detector_path = self._resolve_model_path(self.face_detector_model_path)
+        landmarker_path = self._resolve_model_path(self.face_model_path)
+        pose_path = self._resolve_model_path(self.pose_model_path)
+
+        if detector_path is None and landmarker_path is not None:
+            logger.warning(
+                f"{self.face_detector_model_path} fehlt oder ist leer (0 Bytes) "
+                "– nutze FaceLandmarker-Fallback (langsamer bei Totalen)."
+            )
+        if (detector_path is None and landmarker_path is None) or pose_path is None:
             logger.warning(
                 "Mediapipe Task-Modelle fehlen oder sind leer in models/. Tracking wird ggf. eingeschränkt."
             )
@@ -384,41 +389,73 @@ class FaceTracker:
             new_track.append((t, cx, cy))
         return new_track
 
+    @staticmethod
+    def _split_shots(
+        track: List[Tuple[float, float, float]], cut_jump_px: float = 280.0
+    ) -> List[List[Tuple[float, float, float]]]:
+        if not track:
+            return []
+        shots: List[List[Tuple[float, float, float]]] = [[track[0]]]
+        for pt in track[1:]:
+            prev = shots[-1][-1]
+            jump = ((pt[1] - prev[1]) ** 2 + (pt[2] - prev[2]) ** 2) ** 0.5
+            if cut_jump_px > 0 and jump >= cut_jump_px:
+                shots.append([pt])
+            else:
+                shots[-1].append(pt)
+        return shots
+
     def _smooth_single_shot(
         self,
         shot: List[Tuple[float, float, float]],
         window_length: int,
         polyorder: int,
         deadzone_px: float,
+        smooth_sec: Optional[float] = None,
     ) -> List[Tuple[float, float, float]]:
         if not shot:
             return []
+
+        times_raw = [p[0] for p in shot]
+        dts = [b - a for a, b in zip(times_raw, times_raw[1:]) if b > a]
+        dt = self._median(dts) if dts else 0.1
+        dt = max(0.01, float(dt or 0.1))
+
+        effective_window = window_length
+        if smooth_sec is not None and smooth_sec > 0:
+            win = max(polyorder + 2, int(round(smooth_sec / dt)))
+            if win % 2 == 0:
+                win += 1
+            effective_window = win
 
         try:
             import numpy as np
             from scipy.signal import savgol_filter
 
-            times = np.array([p[0] for p in shot])
+            times = np.array(times_raw)
             xs = np.array([p[1] for p in shot])
             ys = np.array([p[2] for p in shot])
 
-            if len(shot) >= window_length:
-                xs = savgol_filter(xs, window_length, polyorder)
-                ys = savgol_filter(ys, window_length, polyorder)
+            if len(shot) >= effective_window:
+                xs = savgol_filter(xs, effective_window, polyorder)
+                ys = savgol_filter(ys, effective_window, polyorder)
             elif len(shot) > polyorder + 1:
                 w = len(shot) if len(shot) % 2 != 0 else len(shot) - 1
                 if w > polyorder:
                     xs = savgol_filter(xs, w, polyorder)
                     ys = savgol_filter(ys, w, polyorder)
         except ImportError:
-            times = [p[0] for p in shot]
+            times = times_raw
             xs = [p[1] for p in shot]
             ys = [p[2] for p in shot]
 
         smoothed_shot = []
         if len(xs) > 0:
             cam_x, cam_y = xs[0], ys[0]
-            smoothing_factor = 0.03
+            if smooth_sec is not None and smooth_sec > 0:
+                smoothing_factor = max(0.03, min(0.85, 1.0 - math.exp(-dt / max(0.05, smooth_sec))))
+            else:
+                smoothing_factor = 0.03
 
             for i in range(len(xs)):
                 t = times[i]
@@ -445,27 +482,21 @@ class FaceTracker:
         polyorder: int = 2,
         deadzone_px: float = 80.0,
         cut_jump_px: float = 280.0,
+        smooth_sec: Optional[float] = None,
     ) -> List[Tuple[float, float, float]]:
         """
         Beruhigt Tracking-Daten pro Kameraschnitt (Shot-aware Savitzky-Golay +
-        Cinematic Lazy Follow), sodass harte Kameraschnitte nicht verschmiert werden.
+        FPS-normiertes Lazy Follow), sodass harte Kameraschnitte nicht verschmiert werden.
         """
         if not track:
             return []
 
-        shots: List[List[Tuple[float, float, float]]] = [[track[0]]]
-        for pt in track[1:]:
-            prev = shots[-1][-1]
-            jump = ((pt[1] - prev[1]) ** 2 + (pt[2] - prev[2]) ** 2) ** 0.5
-            if cut_jump_px > 0 and jump >= cut_jump_px:
-                shots.append([pt])
-            else:
-                shots[-1].append(pt)
+        shots = self._split_shots(track, cut_jump_px=cut_jump_px)
 
         smoothed_track: List[Tuple[float, float, float]] = []
         for shot_idx, shot in enumerate(shots):
             smoothed_shot = self._smooth_single_shot(
-                shot, window_length, polyorder, deadzone_px
+                shot, window_length, polyorder, deadzone_px, smooth_sec=smooth_sec
             )
             if not smoothed_shot:
                 continue
@@ -478,41 +509,91 @@ class FaceTracker:
 
         return smoothed_track
 
-    def interpolate_track_to_fps(self, track: List[Tuple[float, float, float]], target_fps: float = 30.0) -> List[Tuple[float, float, float]]:
+    def interpolate_track_to_fps(
+        self,
+        track: List[Tuple[float, float, float]],
+        target_fps: float = 30.0,
+        cut_jump_px: float = 280.0,
+    ) -> List[Tuple[float, float, float]]:
         """
-        Interpoliert die Tracking-Punkte linear auf eine feste Framerate (z.B. 30 FPS).
-        Das zwingt FFmpeg dazu, bei jedem Frame weich zu aktualisieren, statt zwischen 
-        weit auseinanderliegenden Keyframes zu springen.
+        Interpoliert Tracking-Punkte pro Kameraschnitt (Shot) auf eine feste Framerate,
+        sodass harte Schnitte als 10ms-Stufe erhalten bleiben statt verschmiert zu werden.
         """
         if not track or len(track) < 2:
             return track
-            
-        import numpy as np
-        
-        times = [p[0] for p in track]
-        xs = [p[1] for p in track]
-        ys = [p[2] for p in track]
-        
-        # Berechne die neue, dichte Zeitachse
-        start_t, end_t = times[0], times[-1]
-        num_frames = max(2, int((end_t - start_t) * target_fps) + 1)
-        new_times = np.linspace(start_t, end_t, num_frames)
-        
-        # Lineare Interpolation der X- und Y-Koordinaten
-        new_xs = np.interp(new_times, times, xs)
-        new_ys = np.interp(new_times, times, ys)
-        
-        return [(float(t), float(x), float(y)) for t, x, y in zip(new_times, new_xs, new_ys)]
 
-    def reduce_keyframes(self, track: List[Tuple[float, float, float]], max_keys: int = 40) -> List[Tuple[float, float, float]]:
-        """Reduziert die Keyframe-Dichte für kürzere FFmpeg-Filtergraphen."""
+        import numpy as np
+
+        shots = self._split_shots(track, cut_jump_px=cut_jump_px)
+        interpolated: List[Tuple[float, float, float]] = []
+        for shot_idx, shot in enumerate(shots):
+            if len(shot) == 1:
+                shot_pts = list(shot)
+            else:
+                times = [p[0] for p in shot]
+                xs = [p[1] for p in shot]
+                ys = [p[2] for p in shot]
+                start_t, end_t = times[0], times[-1]
+                if end_t <= start_t:
+                    shot_pts = list(shot)
+                else:
+                    num_frames = max(2, int((end_t - start_t) * target_fps) + 1)
+                    new_times = np.linspace(start_t, end_t, num_frames)
+                    new_xs = np.interp(new_times, times, xs)
+                    new_ys = np.interp(new_times, times, ys)
+                    shot_pts = [
+                        (float(t), float(x), float(y))
+                        for t, x, y in zip(new_times, new_xs, new_ys)
+                    ]
+            if shot_idx > 0 and interpolated and shot_pts:
+                prev_t, prev_x, prev_y = interpolated[-1]
+                cut_t = shot_pts[0][0]
+                if cut_t - prev_t > 0.02:
+                    interpolated.append((round(cut_t - 0.01, 3), prev_x, prev_y))
+            interpolated.extend(shot_pts)
+
+        return interpolated
+
+    def reduce_keyframes(
+        self,
+        track: List[Tuple[float, float, float]],
+        max_keys: int = 40,
+        cut_jump_px: float = 280.0,
+    ) -> List[Tuple[float, float, float]]:
+        """Reduziert die Keyframe-Dichte pro Shot unter Erhalt aller Schnitt-Grenzen."""
         if not track or max_keys <= 0:
             return track
         if max_keys == 1:
             return [track[0]]
         if len(track) <= max_keys:
             return track
-        return [
-            track[round(i * (len(track) - 1) / (max_keys - 1))]
-            for i in range(max_keys)
-        ]
+
+        shots = self._split_shots(track, cut_jump_px=cut_jump_px)
+        if len(shots) == 1:
+            return [
+                track[round(i * (len(track) - 1) / (max_keys - 1))]
+                for i in range(max_keys)
+            ]
+
+        total_pts = sum(len(s) for s in shots)
+        reduced: List[Tuple[float, float, float]] = []
+        for shot_idx, shot in enumerate(shots):
+            if len(shot) <= 2:
+                shot_reduced = list(shot)
+            else:
+                quota = max(2, round(max_keys * (len(shot) / total_pts)))
+                if len(shot) <= quota:
+                    shot_reduced = list(shot)
+                else:
+                    shot_reduced = [
+                        shot[round(i * (len(shot) - 1) / (quota - 1))]
+                        for i in range(quota)
+                    ]
+            if shot_idx > 0 and reduced and shot_reduced:
+                prev_t, prev_x, prev_y = reduced[-1]
+                cut_t = shot_reduced[0][0]
+                if cut_t - prev_t > 0.02:
+                    reduced.append((round(cut_t - 0.01, 3), prev_x, prev_y))
+            reduced.extend(shot_reduced)
+
+        return reduced

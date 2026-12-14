@@ -16,7 +16,8 @@ from loguru import logger
 
 # Import der Kern-Pipeline
 from video_highlight_pipeline_smart import run_smart_pipeline
-from core.config import settings
+from core.config import load_dotenv_into_environ, load_yaml_defaults, settings
+from core.llm_client import UnifiedLLM
 from domains.highlights.parser import HighlightParser
 from domains.video.hardware import detect_available_nvenc_codecs
 
@@ -80,6 +81,41 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Flag-Overrides
     parser.add_argument(
+        "--config",
+        default=None,
+        help="Optionaler Pfad zu einer YAML-Konfigurationsdatei (Standard: config.yaml)."
+    )
+    parser.add_argument(
+        "--llm-provider",
+        default=None,
+        help="Überschreibt den aktiven LLM-Provider (ollama, openrouter, gemini, openai, llama-server)."
+    )
+    parser.add_argument(
+        "--llm-model",
+        default=None,
+        help="Überschreibt das Modell für den aktiven Provider."
+    )
+    parser.add_argument(
+        "--openrouter-model",
+        default=None,
+        help="Explizites OpenRouter-Modell (z.B. deepseek/deepseek-v4.1-flash)."
+    )
+    parser.add_argument(
+        "--gemini-model",
+        default=None,
+        help="Explizites Gemini-Modell (z.B. gemini-3.6-flash)."
+    )
+    parser.add_argument(
+        "--ollama-model",
+        default=None,
+        help="Explizites lokales Ollama-Modell (z.B. qwen2.5:14b-instruct-q6_K)."
+    )
+    parser.add_argument(
+        "--llm-fallback-provider",
+        default=None,
+        help="Optionaler Fallback-Provider bei Ausfall (z.B. ollama)."
+    )
+    parser.add_argument(
         "--blur_bg",
         action="store_true",
         help="Hintergrund weichzeichnen (statt Smart-Tracking Crop)."
@@ -118,6 +154,17 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Logging Setup
     setup_logging(args.verbose)
+    load_dotenv_into_environ()
+
+    # Optional: Alternative YAML-Config laden
+    if getattr(args, "config", None):
+        cfg_path = Path(args.config)
+        if not cfg_path.exists():
+            logger.error(f"Konfigurationsdatei nicht gefunden: {args.config}")
+            return 2
+        for k, v in load_yaml_defaults(cfg_path).items():
+            if hasattr(settings, k) and v not in (None, ""):
+                setattr(settings, k, v)
 
     # Validierung (Benutzerfehler -> Code 2)
     video_path = Path(args.video)
@@ -126,6 +173,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     # Settings Overrides
+    if getattr(args, "llm_provider", None):
+        settings.llm_provider = args.llm_provider
+    if getattr(args, "llm_fallback_provider", None):
+        settings.llm_fallback_provider = args.llm_fallback_provider
+    if getattr(args, "openrouter_model", None):
+        settings.openrouter_model = args.openrouter_model
+    if getattr(args, "gemini_model", None):
+        settings.gemini_model = args.gemini_model
+    if getattr(args, "ollama_model", None):
+        settings.ollama_model = args.ollama_model
+    if getattr(args, "llm_model", None):
+        active_prov = settings.llm_provider.lower()
+        if active_prov in ("gemini", "gemini-api"):
+            settings.gemini_model = args.llm_model
+        elif active_prov == "openrouter":
+            settings.openrouter_model = args.llm_model
+        elif active_prov == "ollama":
+            settings.ollama_model = args.llm_model
+        elif active_prov == "openai":
+            settings.openai_model = args.llm_model
+        elif active_prov == "llama-server":
+            settings.llama_server_model = args.llm_model
+        settings.llm_model = args.llm_model
+
     if args.blur_bg:
         settings.blur_bg = True
     
@@ -154,6 +225,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 logger.info(f"  {key}: {value}")
             
         logger.info("Geplante Pipeline-Schritte:")
+        preflight = UnifiedLLM.from_settings(settings).preflight_check()
+        logger.info(
+            f"  - LLM: {preflight['provider']} / {preflight['model']} "
+            f"(Endpoint: {preflight['base_url']}, Key: {preflight['api_key_source']})"
+        )
+        for err in preflight.get("errors", []):
+            logger.warning(f"  - LLM Hinweis: {err}")
         logger.info(f"  - Quellvideo: {video_path}")
         logger.info(f"  - Ausgabeverzeichnis: {out_dir}")
         

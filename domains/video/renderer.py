@@ -102,7 +102,31 @@ def render_clip(job: RenderJob) -> Path:
                 **render_kwargs
             )
 
-            renderer.run_ffmpeg(cmd)
+            try:
+                renderer.run_ffmpeg(cmd)
+            except Exception as nvenc_err:
+                requested_codec = str(render_kwargs.get("video_codec", ""))
+                if "nvenc" not in requested_codec.lower():
+                    raise
+                if tmp_out.exists():
+                    try:
+                        tmp_out.unlink()
+                    except OSError:
+                        pass
+                logger.warning(
+                    f"⚠️ [Job {job.job_id}] NVENC-Encoding ({requested_codec}) fehlgeschlagen "
+                    f"– wechsle automatisch auf CPU-Encoding (libx264): {nvenc_err}"
+                )
+                render_kwargs["video_codec"] = "libx264"
+                job.kwargs["video_codec"] = "libx264"
+                cmd = renderer.build_ffmpeg_cmd(
+                    input_video=job.input_video,
+                    start_ts=job.start_ts,
+                    duration=job.duration,
+                    out_file=tmp_out,
+                    **render_kwargs
+                )
+                renderer.run_ffmpeg(cmd)
 
             # Validierung: Existiert die temporäre Datei und ist sie nicht leer?
             if not tmp_out.exists():
@@ -187,17 +211,23 @@ class FFmpegRenderer:
     @staticmethod
     def build_audio_filter_chain(
         measured_loudness: Optional[Dict[str, str]] = None,
+        *,
+        denoise: Optional[bool] = None,
     ) -> str:
         """Build EBU R128 speech filter chain; uses linear two-pass when measured stats are available."""
+        use_denoise = settings.audio_denoise if denoise is None else bool(denoise)
+        prefix = (
+            "highpass=f=80,"
+            + ("afftdn=nf=-25," if use_denoise else "")
+            + "acompressor=threshold=-18dB:ratio=3:attack=15:release=150:makeup=2,"
+        )
         if measured_loudness:
             required = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
             try:
                 vals = {k: float(measured_loudness[k]) for k in required}
                 if all(math.isfinite(v) for v in vals.values()):
                     return (
-                        "highpass=f=80,"
-                        "afftdn=nf=-25,"
-                        "acompressor=threshold=-18dB:ratio=3:attack=15:release=150:makeup=2,"
+                        f"{prefix}"
                         f"loudnorm=I=-14:TP=-1.0:LRA=9:"
                         f"measured_I={vals['input_i']:.2f}:"
                         f"measured_TP={vals['input_tp']:.2f}:"
@@ -208,17 +238,25 @@ class FFmpegRenderer:
                     )
             except (KeyError, TypeError, ValueError):
                 pass
-        return EBU_R128_AUDIO_FILTER_CHAIN
+        if use_denoise:
+            return EBU_R128_AUDIO_FILTER_CHAIN
+        return f"{prefix}loudnorm=I=-14:TP=-1.0:LRA=9:print_format=summary"
 
     def measure_clip_loudness(
-        self, input_video: Path, start_ts: float, duration: float
+        self,
+        input_video: Path,
+        start_ts: float,
+        duration: float,
+        *,
+        denoise: Optional[bool] = None,
     ) -> Optional[Dict[str, str]]:
-        """Run FFmpeg loudnorm pass 1 (null output) and parse JSON loudness stats."""
+        """Run FFmpeg loudnorm pass 1 (null output) with dual_mono=true matching pass 2."""
+        use_denoise = settings.audio_denoise if denoise is None else bool(denoise)
         measure_chain = (
             "highpass=f=80,"
-            "afftdn=nf=-25,"
-            "acompressor=threshold=-18dB:ratio=3:attack=15:release=150:makeup=2,"
-            "loudnorm=I=-14:TP=-1.0:LRA=9:print_format=json"
+            + ("afftdn=nf=-25," if use_denoise else "")
+            + "acompressor=threshold=-18dB:ratio=3:attack=15:release=150:makeup=2,"
+            + "loudnorm=I=-14:TP=-1.0:LRA=9:dual_mono=true:print_format=json"
         )
         cmd = [
             "ffmpeg",
@@ -257,9 +295,14 @@ class FFmpegRenderer:
         return (
             txt.strip()
             .replace("\\", "\\\\")
-            .replace("'", "'\\''")
+            .replace("'", "\u2019")
             .replace(":", "\\:")
-            .replace("\n", "\\\\n")
+            .replace("%", "\\%")
+            .replace(",", "\\,")
+            .replace(";", "\\;")
+            .replace("[", "\\[")
+            .replace("]", "\\]")
+            .replace("\n", "\\n")
         )
 
     @staticmethod
@@ -390,12 +433,13 @@ class FFmpegRenderer:
             return f"if(lte(t,{t_first}),{v_first},if(gte(t,{t_last}),{v_last},{tree_expr}))"
 
         key_x, key_y = [], []
+        max_x = max(0, sw - target_w)
+        max_y = max(0, sh - target_h)
         for t, cx, cy in track:
             scx = cx * s
             scy = cy * s
-            x, y = self._apply_safe_margin(
-                sw, sh, target_w, target_h, scx, scy, mx=180, my=140
-            )
+            x = max(0, min(int(round(scx - target_w / 2)), max_x))
+            y = max(0, min(int(round(scy - target_h / 2)), max_y))
             key_x.append((round(t, 3), x))
             key_y.append((round(t, 3), y))
 
@@ -497,7 +541,13 @@ class FFmpegRenderer:
                 if (fade_in and fade_in_sec > 0)
                 else ""
             )
-            draw_cmd = f"drawtext=text='{txt}':fontcolor=white:fontsize={overlay_fontsize}:line_spacing=12:borderw=5:bordercolor=black:shadowx=3:shadowy=3:shadowcolor=black@0.6:x=(w-text_w)/2:y={overlay_margin_top}"
+            draw_cmd = (
+                f"drawtext=text='{txt}':expansion=none:font='Montserrat':fontcolor=white:"
+                f"fontsize={overlay_fontsize}:line_spacing=12:borderw=4:bordercolor=black:"
+                f"box=1:boxcolor=black@0.55:boxborderw=18:"
+                f"shadowx=2:shadowy=2:shadowcolor=black@0.6:"
+                f"x=(w-text_w)/2:y={overlay_margin_top}"
+            )
             if enable_expr:
                 draw_cmd += f":{enable_expr}"
             v_filters.append(draw_cmd)
@@ -527,9 +577,10 @@ class FFmpegRenderer:
                 f"attack={ducking_attack}:release={ducking_release}:makeup=1.0[music_ducked];"
             )
 
+            limiter_db = getattr(settings, "audio_limiter_db", -1.5)
             mix_chain = (
                 "[voice_norm][music_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[summed];"
-                "[summed]alimiter=limit=-1.0dB:level=disabled:asc=1[a_pre_fade]"
+                f"[summed]alimiter=limit={limiter_db:.1f}dB:level=disabled:asc=1[a_pre_fade]"
             )
             
             a_fades = []

@@ -17,17 +17,21 @@ summarizer_mode: "fast"
 summarizer_preset: "reel"
 summarizer_timeout: 900
 strict_snap_tol: 8
-min_gap_sec: 12
+min_gap_sec: 75
 target_count: 6      # Wir wollen am Ende 6 Reels
-max_highlights: 8    # 8 Highlights suchen
+max_highlights: 10   # 10 kuratierte Highlights für das Scoring
 fix_spelling: false
+spelling_mode: "clips"        # off | clips | sermon
+verify_sermon_bounds: true    # Optionale LLM-Verifikation von Predigtstart/-ende bei --auto-sermon
 llm_titles: true
 
 # --- Spans (Schnittpunkte & Titel) ---
 build_spans: true
 spans_script: "build_highlight_spans.py"
 span_min: 15
-span_max: 45
+span_max: 32
+span_target_min: 20
+span_target_max: 28
 title_min: 3
 title_max: 6
 end_boundary: "end"
@@ -50,10 +54,10 @@ fade_in_sec: 0.15
 fade_out: true
 fade_sec: 1.0
 overlay_title: true
-overlay_fontsize: 40
-overlay_margin_top: 150
-subtitle_fontsize: 10
-subtitle_style: "Fontname=Arial,Fontsize=6,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=1.5,Shadow=0,MarginV=70,Alignment=2,Bold=1"
+overlay_fontsize: 44
+overlay_margin_top: 190
+subtitle_fontsize: 18
+subtitle_style: "Fontname=Montserrat,Fontsize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,MarginV=65,MarginL=30,MarginR=40,Alignment=2,Bold=1"
 
 # --- Face Tracking ---
 face_track: false
@@ -69,21 +73,57 @@ face_use_pose_fallback: true
 face_keys: 200
 blur_bg: true
 
-# ==============================================================================
-# [TEST START: DEEPSEEK COLAB (OPENAI-API)] - ZUM RÜCKGÄNGIGMACHEN DIESEN BLOCK LÖSCHEN
-# ==============================================================================
-llm_provider: "openai"
-llm_model: "ds41"
-openai_base_url: "http://127.0.0.1:18080/v1"
+# --- LLM Provider & Modell-Konfiguration ---
+# 3 primäre Entscheidungsoptionen für llm_provider:
+#   1) "gemini"     -> Google Gemini nativ (1M Kontext, response_schema, ThinkingConfig)
+#   2) "openrouter" -> DeepSeek V4.1 Flash (1M Kontext) & weitere Large-Context-Modelle
+#   3) "ollama"     -> Lokales LLM (Bestandsmodus)
+# API-Keys niemals hier im Klartext speichern, sondern in .env / Umgebungsvariablen:
+#   OPENROUTER_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY
+llm_provider: "ollama"
+llm_fallback_provider: "ollama"
+cloud_chunk_chars: 250000
+gemini_request_delay: 0.0
 
-# --- Vorheriges Produktiv-Setup (deaktiviert): ---
-# llm_provider: "ollama"
-# llm_model: "qwen2.5:14b-instruct-q6_K"
-# gemini_api_key: ""
-# gemini_model: "gemini-2.5-pro"
-# ==============================================================================
-# [TEST END: DEEPSEEK COLAB (OPENAI-API)]
-# ==============================================================================
+# Provider-spezifische Modellnamen & Endpoints
+ollama_model: "qwen2.5:14b-instruct-q6_K"
+ollama_host: "http://127.0.0.1:11434"
+
+openrouter_model: "deepseek/deepseek-v4.1-flash"
+openrouter_base_url: "https://openrouter.ai/api/v1"
+openrouter_json_mode: "auto"
+
+gemini_model: "gemini-3.6-flash"
+
+# Optional für OpenAI oder lokale OpenAI-kompatible Server (z.B. Colab-Tunnel / vLLM):
+# llm_provider: "openai"
+# openai_model: "ds41"
+# openai_base_url: "http://127.0.0.1:18080/v1"
+
+# Optional: Modellwahl pro Arbeitsschritt (überschreibt nur den jeweiligen Schritt)
+# llm_steps:
+#   summarizer:
+#     provider: "gemini"
+#     model: "gemini-3.6-flash"
+#     thinking_budget: 1024
+#   scoring:
+#     provider: "openrouter"
+#     model: "deepseek/deepseek-v4.1-flash"
+#   cutting:
+#     provider: "gemini"
+#     model: "gemini-3.6-flash"
+#     thinking_budget: 1024
+#   titles:
+#     provider: "openrouter"
+#     model: "deepseek/deepseek-v4.1-flash"
+#   captions:
+#     provider: "gemini"
+#     model: "gemini-3.6-flash"
+#     thinking_budget: 0
+#   spelling:
+#     provider: "gemini"
+#     model: "gemini-3.6-flash"
+#     thinking_budget: 0
 
 # --- Viral Style ---
 color_grade: true

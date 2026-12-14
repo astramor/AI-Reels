@@ -26,3 +26,56 @@ def test_run_command_capture_output_false():
     assert result.success
     assert result.stdout == ""
     assert result.stderr == ""
+
+
+def test_process_registry_escalates_sigterm_to_sigkill_and_reaps():
+    import subprocess
+    import time
+    from core.commands import ProcessRegistry
+
+    # Subprozess ignoriert SIGTERM explizit und muss per SIGKILL beendet werden
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(30)",
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert proc.stdout.readline().strip() == "ready"
+    ProcessRegistry.register(proc)
+
+    t0 = time.monotonic()
+    ProcessRegistry.terminate_all(timeout=0.3)
+    elapsed = time.monotonic() - t0
+
+    assert proc.poll() is not None
+    assert elapsed < 3.0
+
+
+def test_process_registry_thread_safe_register_unregister():
+    import threading
+    from unittest.mock import MagicMock
+    from core.commands import ProcessRegistry
+
+    errors = []
+
+    def worker(idx: int):
+        try:
+            for j in range(50):
+                p = MagicMock()
+                p.pid = idx * 1000 + j
+                ProcessRegistry.register(p)
+                ProcessRegistry.unregister(p)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []

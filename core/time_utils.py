@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 from datetime import timedelta
+import math
 from typing import Union, Optional
 
 
@@ -12,22 +13,27 @@ def parse_time_to_seconds(value: Union[str, int, float, timedelta, None]) -> flo
     if value is None:
         return 0.0
     if isinstance(value, (int, float)):
-        return float(value)
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else 0.0
     if isinstance(value, timedelta):
-        return value.total_seconds()
+        parsed = value.total_seconds()
+        return parsed if math.isfinite(parsed) else 0.0
 
-    # String-Parsing (HH:MM:SS oder MM:SS oder SS)
+    # String-Parsing (HH:MM:SS, MM:SS, SS; unterstützt '.' und SRT-Komma ',')
     try:
-        parts = str(value).split(":")
+        cleaned = str(value).strip().replace(",", ".")
+        parts = cleaned.split(":")
         if len(parts) == 3:
-            return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+            parsed = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
         elif len(parts) == 2:
-            return float(parts[0]) * 60 + float(parts[1])
+            parsed = float(parts[0]) * 60 + float(parts[1])
         elif len(parts) == 1:
-            return float(parts[0])
+            parsed = float(parts[0])
+        else:
+            return 0.0
+        return parsed if math.isfinite(parsed) else 0.0
     except (ValueError, TypeError):
         return 0.0
-    return 0.0
 
 
 def seconds_to_hms(seconds: Union[int, float, None]) -> str:
@@ -49,14 +55,13 @@ def seconds_to_hms_ms(seconds: Union[int, float, None]) -> str:
     """
     if seconds is None:
         return "00:00:00.000"
-    t = max(0.0, float(seconds))
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    s = int(t % 60)
-    ms = int(round((t - int(t)) * 1000))
-    if ms >= 1000:
-        s += 1
-        ms -= 1000
+    raw = float(seconds)
+    if not math.isfinite(raw):
+        return "00:00:00.000"
+    total_ms = int(round(max(0.0, raw) * 1000))
+    h, rem = divmod(total_ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1_000)
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 

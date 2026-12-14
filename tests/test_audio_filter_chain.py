@@ -46,4 +46,4 @@ def test_music_branch_uses_ebu_r128_chain_and_true_peak_limiter():
     assert "-filter_complex" in cmd
     filter_complex = cmd[cmd.index("-filter_complex") + 1]
     assert EBU_R128_AUDIO_FILTER_CHAIN in filter_complex
-    assert "alimiter=limit=-1.0dB" in filter_complex
+    assert "alimiter=limit=-1.5dB" in filter_complex

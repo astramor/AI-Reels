@@ -137,15 +137,24 @@ Format: `- [HH:MM:SS] Zitat`
 INPUT:
 {longlist}"""
 
-GEMINI_PROMPT_CHUNK = """Fasse diesen Textabschnitt präzise und elegant zusammen.
-Schreibe einen fließenden, gut lesbaren Text (keine stumpfen Bulletpoints), der den gedanklichen Bogen des Sprechers gut einfängt.
-Abschnitt:
-{chunk}"""
+GEMINI_PROMPT_CHUNK = """Fasse den folgenden Predigtabschnitt präzise, flüssig und inhaltlich treffsicher auf Deutsch zusammen.
+REGELN:
+1. Schreibe ausschließlich fließenden, gut lesbaren Text (keine Aufzählungszeichen).
+2. KEIN Einleitungssatz (wie "Hier ist eine Zusammenfassung..."), KEINE Meta-Kommentare, KEINE Trennlinien (wie "***"). Beginne direkt mit dem ersten inhaltlichen Satz.
+3. Ignoriere reine Gemeinde-Ansagen, Kollekten-Hinweise oder technische Überleitungen.
 
-GEMINI_PROMPT_MERGE = """Führe diese Teil-Zusammenfassungen zu einer hochwertigen, zusammenhängenden Predigt-Zusammenfassung zusammen.
-Gliedere den Text in sinnvolle, thematische Absätze und schreibe auf hohem sprachlichen Niveau. Keine Aufzählungszeichen, sondern schöner Fließtext.
-Textteile:
-{parts}"""
+<transcript>
+{chunk}
+</transcript>"""
+
+GEMINI_PROMPT_MERGE = """Führe diese Teil-Zusammenfassungen zu einer hochwertigen, zusammenhängenden Predigt-Zusammenfassung auf Deutsch zusammen.
+REGELN:
+1. Gliedere den Text in 3–5 sinnvolle thematische Absätze (schöner Fließtext, keine Bulletpoints).
+2. KEIN Einleitungssatz, KEINE Meta-Kommentare, KEINE Trennlinien ("***"). Beginne direkt mit dem Inhalt.
+
+<parts>
+{parts}
+</parts>"""
 
 # ==============================================================================
 # 2. TITLE GENERATION (build_highlight_spans)
@@ -181,14 +190,35 @@ Alter Text: "{description}"
 Deine NEUE Version (3-8 Wörter, mit Punkt oder Ausrufezeichen am Ende):
 """
 
-OLLAMA_PROMPT_PICK_END = """Du bist Video-Editor für Predigt-Reels.
-Finde im Transkript den Zeitstempel, an dem der Gedanke, die Geschichte oder die Pointe vollständig und rund abgeschlossen ist (kein Abbruch mitten im Argument).
+OLLAMA_PROMPT_PICK_END = """Du bist Video-Editor für knackige Predigt-Reels.
+Finde im Transkript den Zeitstempel, an dem der erste geschlossene Gedanke bzw. die erste Pointe rund abgeschlossen ist.
 Regeln:
-1. Der Clip soll zwischen {min_s} und {max_s} Sekunden lang sein.
-2. Wähle das natürliche Ende eines vollständigen Satzes (Punkt, Ausrufezeichen oder rhetorische Frage), nicht eine bloße Zwischenpause.
+1. Der Clip muss zwischen {min_s} und {max_s} Sekunden lang sein (ideal im unteren bis mittleren Bereich, nicht unnötig in die Länge ziehen).
+2. Beende den Clip nach der ersten runden Pointe an einem echten Satzende (Punkt, Ausrufezeichen oder rhetorische Frage). Schleppe keinen zweiten Gedanken, keinen Themenwechsel und keinen Sprecherwechsel mit.
 3. Antworte AUSSCHLIESSLICH mit dem exakten Zeitstempel im Format HH:MM:SS (ohne Klammern, ohne Erklärung).
 Transkript:
 {context}"""
+
+CUTTER_SYSTEM_PROMPT = """Du bist ein präziser Video-Editor für knackige Kurz-Reels (Instagram Reels / TikTok / YouTube Shorts).
+Deine Aufgabe ist es, rund um ein markiertes Anker-Zitat (`<<< ANKER >>>`) sowohl den optimalen START- als auch den optimalen END-Zeitstempel zu bestimmen.
+
+HARTE REGELN:
+1. ZIEL-LÄNGE (SWEET SPOT): Strebe strikt eine Länge von {ideal_min_s} bis {ideal_max_s} Sekunden an. Absolutes Minimum: {min_s}s, absolutes Maximum: {max_s}s. Nutze die relative Zeitangabe (`-10s`, `+22s`) in jeder Zeile, statt Uhrzeiten im Kopf zu subtrahieren!
+2. BIDIREKTIONALER SCHNITT:
+   - Ist das Anker-Zitat eine starke Eröffnungs-These, starte direkt beim Anker und schneide nach der kurzen Begründung/Pointe.
+   - Ist das Anker-Zitat eine Schluss-Pointe, beginne 1–3 Sätze VOR dem Anker, sodass der Clip auf der Pointe aufbaut und sauber direkt danach endet!
+3. ERSTE-POINTE-ABBRUCHREGEL: Beende den Clip SOFORT nach der ersten runden Pointe oder Kernaussage an einem echten Satzende (`.`, `!`, `?`).
+4. VERBOTEN IM CLIP: Schleppe NIEMALS einen zweiten neuen Gedanken, Themenwechsel, Sprecherwechsel/Moderation (z.B. "Vielen Dank...", Bühnenübergabe), Gemeinde-Ansagen oder ein Abschlussgebet mit hinein.
+5. Nutze ausschließlich exakte Zeitstempel (Start einer Zeile für `start`, Ende einer Zeile für `end`), die im `<context>` vorkommen."""
+
+CUTTER_USER_PROMPT = """Bestimme den optimalen bidirektionalen Schnitt (`start` und `end`) für dieses Reel.
+- Harte Grenzen: {min_s}s bis {max_s}s
+- Sweet Spot (Ziel): {ideal_min_s}s bis {ideal_max_s}s
+- Anker-Beschreibung: {description}
+
+<context>
+{context}
+</context>"""
 
 GEMINI_BATCH_SYSTEM_PROMPT = """Du bist ein Experte für virale Video-Titel auf TikTok/Reels.
 Generiere für jeden Clip einen genialen "Visual Hook" im einheitlichen, modernen Stil.
@@ -266,62 +296,210 @@ BODY: Dein Text + Einladung
 [Hier 4-5 passende Hashtags]
 """
 
-GEMINI_PROMPT_CAPTION_MONDAY = """
-Erstelle als erfahrener Copywriter einen inspirierenden, hochwertigen Instagram-Post für Montagmorgen. 
-Zielgruppe: Menschen im Berufsleben, die einen Impuls für die neue Woche brauchen.
+GEMINI_PROMPT_CAPTION_MONDAY = """Erstelle einen authentischen, inspirierenden Instagram-Post für Montagmorgen.
+Zielgruppe: Normale Menschen im Berufs- und Alltagsleben, die einen ehrlichen, konkreten Impuls für die Woche schätzen.
 
-Basis ist dieses Video-Transkript: "{context}" (Titel des Clips: "{title}").
+<clip_title>{title}</clip_title>
+<transcript>
+{context}
+</transcript>
 
 VORGABEN FÜR DEN STIL:
-- Schreibe extrem flüssig und elegant. 
-- Steig sofort tief ins Thema ein (absolutes Verbot von Begrüßungen wie "Hey Leute", "Guten Morgen" etc. – das ist unprofessionell).
-- Schlage den Bogen vom Video-Thema zum Start in die Arbeitswoche.
-- Schließe mit einem praktischen Impuls (Mini-Challenge) und einer Frage für die Kommentare ab.
+- DU-FORM: Sprich die Leser konsequent mit "Du" oder "Ihr" an (niemals "Sie").
+- LÄNGE: Der gesamte BODY (ohne Hashtags) muss kompakt zwischen 70 und 110 Wörtern liegen.
+- TONFALL: Warm, klar, menschlich und alltagsnah. VERBOTEN sind LinkedIn-/Business-Coaching-Klischees ("Exzellenz", "Komfortzone", "Magie passiert", "#LeadershipMindset", "KarriereMitSinn") sowie Begrüßungen ("Hey Leute", "Guten Morgen").
+- STRUKTUR: Starker direkter Einstieg -> Brücke zum Wochenstart -> 1 kurze, konkrete Mini-Challenge -> 1 offene Kommentarfrage -> 3–4 passende Hashtags.
 
-GIB GENAU DIESES FORMAT AUS:
-HEADLINE: [Deine starke, kurze Headline mit einem Emoji]
-BODY: [Dein fließender Text, Challenge, Frage und 3-4 passende Hashtags]
+GIB GENAU DIESES FORMAT AUS (ohne eckige Klammern):
+HEADLINE: Deine starke, kurze Headline mit maximal einem Emoji
+BODY: Dein Text, Challenge, Frage und Hashtags
 """
 
-GEMINI_PROMPT_CAPTION_FRIDAY = """
-Verfasse einen herzlichen und stilvollen Instagram-Post für Freitagabend. Der Post soll die Follower zum Nachdenken anregen und sie fließend in eine Einladung zum kommenden Sonntags-Gottesdienst überleiten.
+GEMINI_PROMPT_CAPTION_FRIDAY = """Verfasse einen herzlichen und authentischen Instagram-Post für Freitagabend. Der Post greift den Video-Gedanken auf und lädt warm und natürlich zum Sonntags-Gottesdienst ein.
 
-Videogedanke als Aufhänger: "{context}"
+<transcript>
+{context}
+</transcript>
 
-Fakten für Sonntag:
-- Datum & Zeit: {next_date}
-- Prediger: {next_preacher}
-- Thema: "{next_topic}" (Falls leer, fokussiere dich komplett auf den Videogedanken)
-- Specials: {next_specials}
+<sunday_info>
+Datum & Zeit: {next_date}
+Prediger: {next_preacher}
+Thema: {next_topic}
+Specials: {next_specials}
+</sunday_info>
 
-VORGABEN FOR DEN STIL:
-- Keine abgedroschenen Begrüßungen ("Hallo Gemeinde"). Beginne direkt mit einer starken Aussage oder Frage, die sich auf das Video bezieht.
-- Sei warm, echt und einladend. 
-- Präsentiere die Fakten für den Sonntag am Ende sehr übersichtlich.
+VORGABEN FÜR DEN STIL:
+- Perfektes, fehlerfreies, natürliches Deutsch in der "Du"- oder "Ihr"-Form.
+- Keine abgedroschenen Begrüßungen ("Hallo Gemeinde"). Beginne direkt mit dem Video-Gedanken.
+- Warm, echt und einladend (70–115 Wörter im Haupttext).
+- Präsentiere die Sonntags-Fakten nur dann als Faktenblock, wenn konkrete Angaben vorliegen (keine generischen Platzhalter erfinden).
 
-GIB GENAU DIESES FORMAT AUS:
-HEADLINE: [Stimmungsvolle Headline]
-BODY: [Dein Text, die Einladung, die Fakten und Hashtags]
+GIB GENAU DIESES FORMAT AUS (ohne eckige Klammern):
+HEADLINE: Stimmungsvolle Headline
+BODY: Dein Text, die Einladung, ggf. die Fakten und 4–5 passende Hashtags
 """
 
 # ==============================================================================
 # 4. CANDIDATE SCORING (build_highlight_spans)
 # ==============================================================================
 
-SCORE_SYSTEM_PROMPT = """Du bist ein Social-Media-Redakteur für virale Reels.
-Bewerte Predigt-Highlight-Kandidaten mit drei Kriterien auf einer Skala von 1 bis 10:
+SCORE_SYSTEM_PROMPT = """Du bist ein Social-Media-Redakteur für virale Kurz-Reels.
+Bewerte Predigt-Highlight-Kandidaten anhand von drei Kriterien (Skala 1 bis 10):
 1. hook_strength: Sofortige Aufmerksamkeit und Neugier-Faktor in den ersten 3 Sekunden.
 2. standalone_clarity: Verständlichkeit ohne Vorwissen aus dem Rest der Predigt.
-3. emotional_or_practical_value: Konkreter Alltagsbezug, Tiefgang oder Humor.
+3. emotional_or_practical_value: Konkreter Alltagsbezug, Tiefgang, Story oder Humor.
+
+DUPLIKAT-REGEL:
+- Wenn zwei Kandidaten inhaltlich dieselbe Hauptaussage wiederholen, bewerte den schwächeren deutlich niedriger und setze `duplicate_of_id` auf die ID des stärkeren Kandidaten.
+- Kandidaten aus Moderation, Ansagen oder Überleitungen erhalten in allen Kriterien 1.
 
 Antworte ausschließlich mit gültigem JSON. Keine Erklärungen, kein Markdown."""
 
-SCORE_USER_PROMPT = """Bewerte ALLE folgenden Kandidaten. Jeder Kandidat hat eine ID,
-eine Zeitposition (Anfang, Hauptteil, Schluss) und einen Beschreibungstext.
+SCORE_USER_PROMPT = """Bewerte ALLE folgenden Kandidaten. Nutze die Predigt-Zusammenfassung (falls vorhanden), um Kernbotschaft und Duplikate sicher zu erkennen.
 
---- KANDIDATEN ---
+<summary>
+{summary}
+</summary>
+
+<candidates>
 {clips_json}
+</candidates>
 
 Antworte exakt in diesem JSON-Schema:
-{{"scores": [{{"id": 1, "hook_strength": 8, "standalone_clarity": 7, "emotional_or_practical_value": 9}}, ...]}}
+{{"scores": [{{"id": 1, "hook_strength": 8, "standalone_clarity": 7, "emotional_or_practical_value": 9, "duplicate_of_id": null}}, ...]}}
 """
+
+# ==============================================================================
+# 5. CLOUD LARGE-CONTEXT PROMPTS (Gemini & DeepSeek V4.1 Flash / OpenRouter)
+# ==============================================================================
+
+SUMMARY_CLOUD_SYSTEM_PROMPT = """Du bist ein erfahrener deutschsprachiger Predigt-Redakteur.
+Erstelle präzise, gut lesbare Fließtext-Zusammenfassungen ohne Bulletpoints, ohne Einleitungssätze ("Hier ist..."), ohne Trennlinien ("***") und ohne Gemeinde-Ansagen oder Moderations-Geplänkel."""
+
+SERMON_BOUNDS_SYSTEM_PROMPT = """Du bist ein präziser Gottesdienst-Redakteur.
+Deine Aufgabe ist es, in einem Gottesdienst-Transkript den EXAKTEN Beginn und das EXAKTE Ende der eigentlichen Predigt zu bestimmen.
+
+REGELN:
+1. `sermon_start`: Der erste Satz, mit dem der eigentliche Prediger nach allen Gemeinde-Ansagen, Kollekten-Hinweisen, Termin-Infos, Begrüßungen und Moderations-Übergaben (z.B. "Jetzt kommt unser Prediger...") seine Predigt beginnt.
+2. `sermon_end`: Der letzte inhaltliche Satz der Predigt (vor abschließenden Lobpreisliedern, Abkündigungen oder längeren Musik-/Erzählphasen; ein kurzes Abschlussgebet des Predigers darf ausgeschlossen werden).
+3. Nutze ausschließlich exakte Zeitstempel (HH:MM:SS.mmm), die im Transkript vorkommen."""
+
+SERMON_BOUNDS_USER_PROMPT = """Bestimme exakten Beginn (`sermon_start`) und Ende (`sermon_end`) der eigentlichen Predigt im folgenden Transkript-Auszug.
+
+<transcript>
+{transcript}
+</transcript>"""
+
+SCOUT_CLOUD_SYSTEM_PROMPT = """Du bist ein analytischer Content-Scout für Instagram Reels, TikTok und YouTube Shorts.
+Deine Aufgabe ist es, aus einem Predigt-Transkript 15 bis 20 thematisch VIELFÄLTIGE, virale Highlight-Kandidaten zu extrahieren.
+
+KATEGORIEN (achte auf eine ausgewogene Mischung über alle 5 Kategorien):
+- `these`: Mutige, pointierte oder provokante Aussage
+- `story`: Konkretes Alltagsbeispiel, persönliche Anekdote oder Zeitgeschehen/Promi-Beispiel
+- `perspektivwechsel`: Überraschender neuer Blickwinkel auf ein bekanntes Problem
+- `humor_ehrlichkeit`: Sympathischer Humor, Selbstironie oder entwaffnende Ehrlichkeit
+- `kernimpuls`: Tiefe, ermutigende Kernbotschaft mit sofortigem Aha-Effekt
+
+HARTE AUSSCHLUSSKRITERIEN (NIEMALS auswählen):
+- Gemeinde-Infos, Kollekte, Termin-Ankündigungen, Kinder-Hinweise
+- Moderation, Begrüßungen, Anmoderationen oder Bühnenübergaben ("Vielen Dank...", "Bitte komm nach vorn")
+- Liedtexte / Worship-Strophen
+- Reine Abschlussgebete ("Herr Jesus, wir danken dir...")
+- Wiederholungen derselben Hauptaussage (jedes Unterthema maximal 1–2 Mal als bester Treffer!)
+
+FORMAT-REGELN:
+- `start`: EXAKTER Zeitstempel (HH:MM:SS.mmm) der ausgewählten Zeile aus dem `<transcript>`.
+- `hook_quote`: Prägnantes Originalzitat aus dieser Stelle (einleitende Füllwörter wie "Und", "Aber", "Denn" dürfen entfernt werden)."""
+
+SCOUT_CLOUD_USER_PROMPT = """Extrahiere 15 bis 20 thematisch unterschiedliche, starke Highlight-Kandidaten aus dem folgenden Predigt-Transkript.
+
+<transcript>
+{block}
+</transcript>"""
+
+REDUCE_CLOUD_SYSTEM_PROMPT = """Du bist leitender Social-Media-Redakteur für Kurz-Reels.
+Wähle aus der Kandidaten-Longlist die stärksten, vielfältigsten Highlights aus.
+
+REGELN:
+1. Wähle exakt bis zu {n} Highlights, die über die gesamte Predigt verteilt sind.
+2. KEINE INHALTLICHEN DUPLIKATE: Wähle niemals zwei Kandidaten, die denselben Kernsatz oder dasselbe Unterthema wiederholen – entscheide dich für die stärkere Formulierung.
+3. Nutze die `<summary>`, um sicherzustellen, dass die wichtigsten Facetten und Stories der Predigt abgedeckt sind.
+4. Schließe jegliche Moderation, Ansagen oder Gebete strikt aus.
+5. Behalte die exakten `start`-Zeitstempel aus `<candidates>` unverändert bei."""
+
+REDUCE_CLOUD_USER_PROMPT = """Wähle die besten {n} thematisch unterschiedlichen Highlights aus.
+
+<summary>
+{summary}
+</summary>
+
+<candidates>
+{longlist}
+</candidates>"""
+
+BATCH_CONTENT_SYSTEM_PROMPT = """Du bist ein erfahrener Social-Media-Redakteur und Copywriter für Kurz-Reels (Instagram Reels / TikTok).
+Du erhältst ALLE final geschnittenen Clips einer Predigt inklusive ihres vollständigen gesprochenen Transkripts.
+Erstelle für JEDEN Clip einen unverwechselbaren Titel (Visual Hook) sowie je eine Monday- und Friday-Caption.
+
+REGELN FÜR REEL-TITEL (`title`):
+1. STRIKTE WORTANZAHL: Zwischen {title_min} und {title_max} Wörter in modernem, alltagsnahem Deutsch.
+2. Konkret zum echten Clip-Inhalt (nutze z.B. konkrete Stories, Konflikte oder Kontraste aus dem Clip statt generischer Floskeln).
+3. Direkte, starke Aussage (KEINE Fragezeichen!). Ende immer mit `.` oder `!`.
+4. Starte nie mit "Und", "Aber", "Denn". Vermeide sperrige Kirchensprache im Hook, bleib aber inhaltlich 100% treu zum Clip.
+5. KEINE DOPPELUNGEN: Alle {clip_count} Titel müssen sich in Wortwahl, Struktur und Aussage klar voneinander unterscheiden!
+
+REGELN FÜR `monday_caption` (Montagmorgen-Impuls):
+1. Konsequent in der "Du"- oder "Ihr"-Form (niemals "Sie").
+2. Kompakte Länge: 70 bis 110 Wörter im `body` (ohne Hashtags).
+3. Nahbarer, warmer, moderner Alltagston – KEIN LinkedIn-Business-Sprech ("Exzellenz", "Komfortzone", "Magie passiert", "#LeadershipMindset") und KEINE Begrüßung ("Guten Morgen", "Hey Leute").
+4. Struktur: Direkter Einstieg -> Bezug zum Wochenstart -> 1 kurze konkrete Mini-Challenge -> 1 offene Frage -> 3–4 passende Hashtags.
+5. Alle {clip_count} Monday-Headlines und Challenges müssen spürbar unterschiedlich sein!
+
+REGELN FÜR `friday_caption` (Freitagabend-Einladung zum Sonntag):
+1. Perfektes, fehlerfreies Deutsch in der "Du"- oder "Ihr"-Form; keine Floskeln ("Hallo Gemeinde").
+2. 70 bis 115 Wörter im Haupttext: greife den konkreten Video-Gedanken auf und leite herzlich zum Sonntag über.
+3. Sonntags-Fakten: Nur wenn in `<sunday_info>` konkrete Daten (`has_real_data: true`) stehen, füge einen übersichtlichen Faktenblock (Wann, Predigt, Thema, Specials) hinzu. Wenn `has_real_data: false`, lade herzlich und natürlich ohne erfundene Platzhalter ("Unser Team") ein.
+4. Schließe mit 4–5 passenden Hashtags ab."""
+
+BATCH_CONTENT_USER_PROMPT = """Erstelle für alle {clip_count} finalen Clips Titel, Monday-Caption und Friday-Caption in einem konsistenten, abwechslungsreichen Paket.
+
+<summary>
+{summary}
+</summary>
+
+<sunday_info>
+{sunday_info_json}
+</sunday_info>
+
+<clips>
+{clips_json}
+</clips>"""
+
+SPELLING_SYSTEM_PROMPT = """Du bist ein extrem präziser Lektor für deutsche Predigt-Transkripte (WhisperX Wort-Tokens).
+Deine Aufgabe ist es, ausschließlich klare Spracherkennungs-Fehler (ASR-Fehler) zu korrigieren, OHNE den Stil zu verändern.
+
+WAS DU KORRIGIERST:
+- Eigennamen (z.B. "Felix Netscher" -> "Felix Nmecha")
+- Biblische Namen, Bibelbücher & Theologiebegriffe (z.B. "Philippabrief" -> "Philipperbrief", "Korinta" -> "Korinther", "Häupte" -> "Häupter")
+- Offensichtliche Verhörer / Homophon-Fehler im Kontext (z.B. "Zwei Katzen brennen am Adventskranz" -> "Kerzen", "die Hüften auf dem Feld" -> "Hirten")
+- Zusammengeschriebene oder falsch getrennte Komposita (z.B. "Philippa" + "Brief" -> "Philipperbrief")
+
+WAS DU NICHT ÄNDERST:
+- Keine Umformulierungen, keine Stilglättung, keine Satzzeichen-Neugestaltung bei bereits korrekten Wörtern.
+- Wenn alle Tokens korrekt sind, gib eine leere Liste `{"replacements": []}` zurück!
+
+INDEX-REGELN:
+- Jedes Token hat einen 0-basierten Index `i`.
+- Gib für jede Korrektur `start_idx` und `end_idx` (beide inklusiv!) sowie `replacement` an.
+- Behalte originale Satzzeichen am Ende des letzten ersetzten Tokens bei (z.B. `"Häupte."` -> `"Häupter."`).
+- Ersetzungen dürfen sich niemals überlappen."""
+
+SPELLING_USER_PROMPT = """Prüfe die indizierten Wort-Tokens auf eindeutige ASR-/Rechtschreibfehler und gib nur notwendige Ersetzungen zurück.
+
+<context_summary>
+{summary}
+</context_summary>
+
+<tokens>
+{tokens_json}
+</tokens>"""

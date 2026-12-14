@@ -369,3 +369,139 @@ def test_openrouter_invalid_json_output_raises_clear_error(monkeypatch):
 
     with pytest.raises(ValueError, match="Invalid JSON output"):
         llm.chat_json("system", "user")
+
+
+def test_gemini_passes_max_output_tokens_thinking_config_and_no_default_sleep(monkeypatch):
+    from pydantic import BaseModel
+
+    class SampleSchema(BaseModel):
+        answer: str
+
+    calls = []
+    sleep_calls = []
+
+    class FakeGeminiModels:
+        def generate_content(self, model, contents, config):
+            calls.append({"model": model, "contents": contents, "config": config})
+            return SimpleNamespace(text='{"answer": "ok"}')
+
+    class FakeGeminiClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = FakeGeminiModels()
+
+    monkeypatch.setattr(llm_client.genai, "Client", FakeGeminiClient)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+    llm = UnifiedLLM(
+        {
+            "llm_provider": "gemini",
+            "gemini_api_key": "fake-gem-key",
+            "gemini_model": "gemini-3.6-flash",
+        }
+    )
+    raw = llm.chat_json(
+        "sys",
+        "usr",
+        json_schema=SampleSchema,
+        max_tokens=512,
+        thinking_budget=1024,
+    )
+    assert raw == '{"answer": "ok"}'
+    assert sleep_calls == []
+    assert len(calls) == 1
+    cfg = calls[0]["config"]
+    assert cfg.max_output_tokens == 512
+    assert cfg.response_mime_type == "application/json"
+    assert cfg.response_schema is SampleSchema
+    assert cfg.thinking_config is not None
+    assert cfg.thinking_config.thinking_budget == 1024
+
+
+def test_gemini_retries_without_thinking_config_when_unsupported(monkeypatch):
+    calls = []
+
+    class RejectThinkingModels:
+        def generate_content(self, model, contents, config):
+            calls.append(config)
+            if getattr(config, "thinking_config", None) is not None:
+                raise RuntimeError("400 INVALID_ARGUMENT: thinking_config is not supported for this model")
+            return SimpleNamespace(text="plain ok")
+
+    class FakeGeminiClient:
+        def __init__(self, api_key, http_options=None):
+            self.models = RejectThinkingModels()
+
+    monkeypatch.setattr(llm_client.genai, "Client", FakeGeminiClient)
+    llm = UnifiedLLM(
+        {
+            "llm_provider": "gemini",
+            "gemini_api_key": "fake-gem-key",
+            "gemini_model": "gemini-legacy",
+        }
+    )
+    assert llm.chat("sys", "usr", thinking_budget=512) == "plain ok"
+    assert len(calls) == 2
+    assert calls[0].thinking_config is not None
+    assert calls[1].thinking_config is None
+
+
+def test_openrouter_auto_json_schema_and_three_step_fallback(monkeypatch):
+    from pydantic import BaseModel
+
+    class ClipOut(BaseModel):
+        start: str
+        end: str
+
+    class CascadeClient:
+        def __init__(self, base_url, api_key, timeout=None):
+            self.calls = []
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+        def create(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            rf = kwargs.get("response_format")
+            if isinstance(rf, dict) and rf.get("type") == "json_schema":
+                raise RuntimeError("Unsupported parameter: json_schema not supported")
+            if rf == {"type": "json_object"}:
+                raise RuntimeError("Unsupported parameter: response_format invalid")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"start": "00:00:01", "end": "00:00:25"}'))]
+            )
+
+    monkeypatch.setattr(llm_client, "OpenAI", CascadeClient)
+    llm = UnifiedLLM(
+        {
+            "llm_provider": "openrouter",
+            "openrouter_api_key": "fake-or-key",
+            "openrouter_model": "deepseek/deepseek-v4.1-flash",
+            "openrouter_json_mode": "auto",
+        }
+    )
+    raw = llm.chat_json("sys", "usr", json_schema=ClipOut, max_tokens=512)
+    assert raw == '{"start": "00:00:01", "end": "00:00:25"}'
+    client = llm._clients["openrouter"]
+    assert len(client.calls) == 3
+    assert client.calls[0]["response_format"]["type"] == "json_schema"
+    assert client.calls[0]["response_format"]["json_schema"]["strict"] is True
+    assert client.calls[0]["response_format"]["json_schema"]["schema"]["additionalProperties"] is False
+    assert client.calls[1]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in client.calls[2]
+
+
+def test_openai_provider_defaults_to_openai_api_not_openrouter(monkeypatch):
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-key")
+    constructed = []
+
+    class CaptureOpenAI:
+        def __init__(self, base_url, api_key, timeout=None):
+            constructed.append((base_url, api_key))
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=lambda **kwargs: None)
+            )
+
+    monkeypatch.setattr(llm_client, "OpenAI", CaptureOpenAI)
+    llm = UnifiedLLM({"llm_provider": "openai"})
+    llm._init_provider("openai")
+    assert llm.openai_base_url == "https://api.openai.com/v1"
+    assert constructed == [("https://api.openai.com/v1", "fake-openai-key")]

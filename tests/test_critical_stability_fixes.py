@@ -423,3 +423,46 @@ def test_redact_command_and_command_error_hide_api_keys():
     err = CommandError(CommandResult(cmd, 1, "", "boom"))
     assert "sk-secret-123" not in str(err)
     assert "gem-secret-456" not in str(err)
+
+
+def test_face_tracker_warns_when_face_detector_missing_or_empty(tmp_path, monkeypatch):
+    from loguru import logger
+
+    messages = []
+    sink_id = logger.add(lambda msg: messages.append(str(msg)), level="WARNING")
+    try:
+        empty_det = tmp_path / "face_detector.task"
+        empty_det.write_bytes(b"")
+        valid_lm = tmp_path / "face_landmarker.task"
+        valid_lm.write_bytes(b"weights")
+        valid_pose = tmp_path / "pose_landmarker.task"
+        valid_pose.write_bytes(b"weights")
+
+        monkeypatch.setattr(
+            FaceTracker,
+            "_resolve_model_path",
+            lambda self, rel: (
+                None
+                if "face_detector" in rel
+                else (valid_lm if "face_landmarker" in rel else valid_pose)
+            ),
+        )
+        FaceTracker()
+    finally:
+        logger.remove(sink_id)
+
+    assert any("FaceLandmarker-Fallback" in m for m in messages)
+
+
+def test_pyproject_and_ci_packaging_consistency():
+    pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
+    assert 'py-modules = [' in pyproject_text
+    assert '"main"' in pyproject_text
+    assert "[tool.ruff]" in pyproject_text
+
+    ci_compat = Path(".github/workflows/python-compatibility.yml").read_text(encoding="utf-8")
+    assert '"3.9"' not in ci_compat
+    assert "pytest" in ci_compat
+
+    ci_release = Path(".github/workflows/build-and-release.yml").read_text(encoding="utf-8")
+    assert '"3.9"' not in ci_release

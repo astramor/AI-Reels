@@ -1,7 +1,9 @@
+from contextvars import ContextVar
 from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple, Type
 import os
 import shutil
 import yaml
@@ -23,9 +25,41 @@ SETTINGS_ALIASES = {
 }
 
 
-def load_yaml_defaults() -> dict:
+def load_dotenv_into_environ(dotenv_path: Path = Path(".env")) -> Dict[str, str]:
+    """Load key=value pairs from .env into os.environ without overwriting existing env vars."""
+    path = Path(dotenv_path)
+    if not path.exists():
+        return {}
+    loaded: Dict[str, str] = {}
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        loaded[key] = val
+        if not os.environ.get(key):
+            os.environ[key] = val
+    return loaded
+
+
+def load_yaml_defaults(yaml_path: Path = Path("config.yaml")) -> dict:
     """Load config.yaml and map its keys to Settings field names."""
-    yaml_path = Path("config.yaml")
+    yaml_path = Path(yaml_path)
     if not yaml_path.exists():
         return {}
     try:
@@ -36,17 +70,49 @@ def load_yaml_defaults() -> dict:
     if not isinstance(data, dict):
         return {}
     mapped = {SETTINGS_ALIASES.get(key, key): value for key, value in data.items()}
-    # API keys are environment-first: empty/null YAML values and YAML values
-    # that would shadow a set environment variable are omitted from Settings.
-    api_key_env = {
-        "openai_api_key": "OPENAI_API_KEY",
-        "gemini_api_key": "GEMINI_API_KEY",
-        "openrouter_api_key": "OPENROUTER_API_KEY",
-    }
-    for key, env_name in api_key_env.items():
-        if mapped.get(key) in ("", None) or os.getenv(env_name, "").strip():
+    # API keys and all other settings are environment-first: empty/null API
+    # keys and any YAML value shadowed by a set environment variable are omitted.
+    api_key_fields = ("openai_api_key", "gemini_api_key", "openrouter_api_key")
+    for key in api_key_fields:
+        if mapped.get(key) in ("", None):
             mapped.pop(key, None)
+
+    for field_name, field_info in Settings.model_fields.items():
+        if field_name not in mapped:
+            continue
+        alias = field_info.validation_alias
+        env_name = alias if isinstance(alias, str) else field_name.upper()
+        if os.getenv(env_name, "").strip():
+            mapped.pop(field_name, None)
     return mapped
+
+
+class _YamlConfigSettingsSource(PydanticBaseSettingsSource):
+    """Low-priority YAML settings source evaluated after init, env, and .env."""
+
+    def __init__(self, settings_cls: Type[BaseSettings], yaml_path: Path):
+        super().__init__(settings_cls)
+        self.yaml_path = Path(yaml_path)
+        self._data = load_yaml_defaults(self.yaml_path)
+
+    def get_field_value(
+        self, field: FieldInfo, field_name: str
+    ) -> Tuple[Any, str, bool]:
+        if field_name in self._data:
+            return self._data[field_name], field_name, False
+        return None, field_name, False
+
+    def __call__(self) -> Dict[str, Any]:
+        return {
+            field_name: self._data[field_name]
+            for field_name in self.settings_cls.model_fields
+            if field_name in self._data
+        }
+
+
+_ACTIVE_YAML_PATH: ContextVar[Optional[Path]] = ContextVar(
+    "_ACTIVE_YAML_PATH", default=None
+)
 
 def get_default_device() -> str:
     return "cuda" if shutil.which("nvidia-smi") else "cpu"
@@ -64,18 +130,27 @@ class Settings(BaseSettings):
     gemini_api_key: Optional[SecretStr] = Field(default=None, validation_alias="GEMINI_API_KEY")
     llm_provider: str = Field(default="ollama", validation_alias="LLM_PROVIDER")
     llm_model: str = Field(default="qwen2.5:14b-instruct-q6_K", validation_alias="LLM_MODEL")
-    gemini_model: str = Field(default="gemini-2.0-flash", validation_alias="GEMINI_MODEL")
+    gemini_model: str = Field(default="gemini-3.6-flash", validation_alias="GEMINI_MODEL")
     openrouter_model: Optional[str] = Field(default=None, validation_alias="OPENROUTER_MODEL")
     openai_model: Optional[str] = Field(default=None, validation_alias="OPENAI_MODEL")
     ollama_model: Optional[str] = Field(default=None, validation_alias="OLLAMA_MODEL")
     llama_server_model: Optional[str] = Field(default=None, validation_alias="LLAMA_SERVER_MODEL")
 
     # --- OpenAI-compatible providers (OpenRouter, llama-server, etc.) ---
-    openai_base_url: str = Field(default="https://openrouter.ai/api/v1", validation_alias="OPENAI_BASE_URL")
+    openai_base_url: str = Field(default="https://api.openai.com/v1", validation_alias="OPENAI_BASE_URL")
     openai_api_key: str = Field(default="", validation_alias="OPENAI_API_KEY")
     openrouter_base_url: str = Field(default="https://openrouter.ai/api/v1", validation_alias="OPENROUTER_BASE_URL")
     openrouter_api_key: Optional[SecretStr] = Field(default=None, validation_alias="OPENROUTER_API_KEY")
     openrouter_json_mode: str = Field(default="unknown", validation_alias="OPENROUTER_JSON_MODE")
+    llama_server_base_url: str = Field(default="http://127.0.0.1:8080/v1", validation_alias="LLAMA_SERVER_BASE_URL")
+    ollama_host: str = Field(default="http://127.0.0.1:11434", validation_alias="OLLAMA_HOST")
+    llm_fallback_provider: str = Field(default="ollama", validation_alias="LLM_FALLBACK_PROVIDER")
+    llm_timeout: float = Field(default=120.0, validation_alias="LLM_TIMEOUT", gt=0.0)
+    llm_max_retries: int = Field(default=2, validation_alias="LLM_MAX_RETRIES", ge=0)
+    gemini_request_delay: float = Field(default=0.0, validation_alias="GEMINI_REQUEST_DELAY", ge=0.0)
+    gemini_thinking: Dict[str, Any] = Field(default_factory=dict)
+    cloud_chunk_chars: int = Field(default=250000, validation_alias="CLOUD_CHUNK_CHARS", gt=0)
+    llm_steps: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
     # --- WhisperX / Transcription ---
     whisper_model: str = Field(default="large-v2", validation_alias="WHISPER_MODEL")
@@ -141,15 +216,19 @@ class Settings(BaseSettings):
     summarizer_preset: str = Field(default="reel", validation_alias="SUMMARIZER_PRESET")
     summarizer_timeout: int = Field(default=900, validation_alias="SUMMARIZER_TIMEOUT")
     strict_snap_tol: int = Field(default=8, validation_alias="STRICT_SNAP_TOL")
-    min_gap_sec: int = Field(default=12, validation_alias="MIN_GAP_SEC")
+    min_gap_sec: int = Field(default=75, validation_alias="MIN_GAP_SEC")
     target_count: int = Field(default=6, validation_alias="TARGET_COUNT")
-    max_highlights: int = Field(default=8, validation_alias="MAX_HIGHLIGHTS")
+    max_highlights: int = Field(default=10, validation_alias="MAX_HIGHLIGHTS")
     fix_spelling: bool = Field(default=False, validation_alias="FIX_SPELLING")
+    spelling_mode: str = Field(default="clips", validation_alias="SPELLING_MODE")
+    verify_sermon_bounds: bool = Field(default=True, validation_alias="VERIFY_SERMON_BOUNDS")
     llm_titles: bool = Field(default=True, validation_alias="LLM_TITLES")
     build_spans: bool = Field(default=True, validation_alias="BUILD_SPANS")
     spans_script: str = Field(default="build_highlight_spans.py", validation_alias="SPANS_SCRIPT")
     span_min: int = Field(default=15, validation_alias="SPAN_MIN")
-    span_max: int = Field(default=20, validation_alias="SPAN_MAX")
+    span_max: int = Field(default=32, validation_alias="SPAN_MAX")
+    span_target_min: int = Field(default=20, validation_alias="SPAN_TARGET_MIN")
+    span_target_max: int = Field(default=28, validation_alias="SPAN_TARGET_MAX")
     title_min: int = Field(default=3, validation_alias="TITLE_MIN")
     title_max: int = Field(default=6, validation_alias="TITLE_MAX")
     end_boundary: str = Field(default="end", validation_alias="END_BOUNDARY")
@@ -165,6 +244,8 @@ class Settings(BaseSettings):
     overlay_margin_top: int = Field(default=140, validation_alias="OVERLAY_MARGIN_TOP")
     
     loudnorm: bool = Field(default=False, validation_alias="LOUDNORM")
+    audio_denoise: bool = Field(default=True, validation_alias="AUDIO_DENOISE")
+    audio_limiter_db: float = Field(default=-1.5, validation_alias="AUDIO_LIMITER_DB", ge=-6.0, le=0.0)
     fade_in: bool = Field(default=False, validation_alias="FADE_IN")
     fade_in_sec: float = Field(default=0.5, validation_alias="FADE_IN_SEC", ge=0.0)
     fade_out: bool = Field(default=False, validation_alias="FADE_OUT")
@@ -211,4 +292,38 @@ class Settings(BaseSettings):
         populate_by_name=True,
     )
 
-settings = Settings(**load_yaml_defaults())
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: Type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> Tuple[PydanticBaseSettingsSource, ...]:
+        yaml_path = _ACTIVE_YAML_PATH.get()
+        if yaml_path is None:
+            return (init_settings, env_settings, dotenv_settings, file_secret_settings)
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            _YamlConfigSettingsSource(settings_cls, yaml_path),
+            file_secret_settings,
+        )
+
+    @classmethod
+    def from_yaml(
+        cls,
+        yaml_path: Path = Path("config.yaml"),
+        **overrides: Any,
+    ) -> "Settings":
+        """Load settings with strict precedence: overrides > env > .env > YAML > defaults."""
+        token = _ACTIVE_YAML_PATH.set(Path(yaml_path))
+        try:
+            return cls(**overrides)
+        finally:
+            _ACTIVE_YAML_PATH.reset(token)
+
+
+settings = Settings.from_yaml()

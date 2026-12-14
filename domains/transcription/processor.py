@@ -177,11 +177,10 @@ class SubtitleProcessor:
         pass
 
     def fmt_ass_time(self, seconds: float) -> str:
-        seconds = max(0, seconds)
-        h = int(seconds // 3600)
-        m = int((seconds % 3600) // 60)
-        s = int(seconds % 60)
-        cs = int((seconds * 100) % 100)
+        total_cs = int(round(max(0.0, float(seconds)) * 100))
+        h, rem = divmod(total_cs, 360_000)
+        m, rem = divmod(rem, 6_000)
+        s, cs = divmod(rem, 100)
         return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
     def snap_start_to_json_word(
@@ -223,7 +222,19 @@ class SubtitleProcessor:
         return approximate_start
 
     def generate_karaoke_ass(
-        self, json_path: Path, start_abs: float, duration: float, out_ass: Path, margin_v: int = 250
+        self,
+        json_path: Path,
+        start_abs: float,
+        duration: float,
+        out_ass: Path,
+        margin_v: int = 440,
+        margin_l: int = 120,
+        margin_r: int = 160,
+        font_name: str = "Montserrat",
+        font_size: int = 68,
+        max_words: int = 4,
+        max_chars: int = 34,
+        pause_split_sec: float = 0.7,
     ):
         with open(json_path, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -241,7 +252,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,85,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,0,2,80,80,{margin_v},1
+Style: Default,{font_name},{font_size},&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,{margin_l},{margin_r},{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -250,14 +261,47 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         clip_end_abs = start_abs + duration
         all_words = []
         for seg in data.get("segments", []):
-            for w in seg.get("words", []):
-                if w["end"] > start_abs and w["start"] < clip_end_abs:
-                    w_clean = w.copy()
-                    if w_clean["start"] < start_abs:
-                        w_clean["start"] = start_abs
-                    if w_clean["end"] > clip_end_abs:
-                        w_clean["end"] = clip_end_abs
-                    all_words.append(w_clean)
+            seg_words = [
+                w
+                for w in seg.get("words", [])
+                if w.get("start") is not None and w.get("end") is not None
+            ]
+            if seg_words:
+                for w in seg_words:
+                    if w["end"] > start_abs and w["start"] < clip_end_abs:
+                        w_clean = w.copy()
+                        if w_clean["start"] < start_abs:
+                            w_clean["start"] = start_abs
+                        if w_clean["end"] > clip_end_abs:
+                            w_clean["end"] = clip_end_abs
+                        all_words.append(w_clean)
+            else:
+                # Fallback für Segmente ohne WhisperX-Wort-Alignment (z. B. Zahlen/Fremdwörter)
+                seg_start = seg.get("start")
+                seg_end = seg.get("end")
+                seg_text = str(seg.get("text", "")).strip()
+                if (
+                    seg_start is not None
+                    and seg_end is not None
+                    and seg_text
+                    and float(seg_end) > start_abs
+                    and float(seg_start) < clip_end_abs
+                ):
+                    tokens = seg_text.split()
+                    s0 = max(float(seg_start), start_abs)
+                    e0 = min(float(seg_end), clip_end_abs)
+                    if tokens and e0 > s0:
+                        weights = [max(1, len(t)) for t in tokens]
+                        total_w = float(sum(weights))
+                        acc = s0
+                        for k, tok in enumerate(tokens):
+                            tok_end = (
+                                e0
+                                if k == len(tokens) - 1
+                                else min(e0, s0 + (e0 - s0) * (sum(weights[: k + 1]) / total_w))
+                            )
+                            all_words.append({"word": tok, "start": acc, "end": max(acc, tok_end)})
+                            acc = tok_end
 
         if not all_words:
             logger.warning("   -> Warnung: Keine Wörter im Zeitraum gefunden.")
@@ -265,20 +309,40 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
         chunks = []
         current_chunk = []
-        MAX_WORDS_PER_SCREEN = 6
+        current_chars = 0
 
         for i, w in enumerate(all_words):
-            current_chunk.append(w)
             word_text = w["word"].strip()
+            if not word_text:
+                continue
+
+            # Sprechpause >= pause_split_sec trennt Chunks, damit kein Wort in der Stille einfriert
+            if current_chunk and (w["start"] - current_chunk[-1]["end"]) >= pause_split_sec:
+                chunks.append(current_chunk)
+                current_chunk = []
+                current_chars = 0
+
+            projected_chars = current_chars + len(word_text) + (1 if current_chunk else 0)
+            if current_chunk and (len(current_chunk) >= max_words or projected_chars > max_chars):
+                chunks.append(current_chunk)
+                current_chunk = []
+                current_chars = 0
+
+            current_chunk.append(w)
+            current_chars += len(word_text) + (1 if len(current_chunk) > 1 else 0)
             is_punctuation = word_text.endswith((".", "!", "?", ",", ":"))
 
             if (
-                len(current_chunk) >= MAX_WORDS_PER_SCREEN
-                or (is_punctuation and len(current_chunk) > 3)
+                len(current_chunk) >= max_words
+                or (is_punctuation and len(current_chunk) >= 2)
                 or i == len(all_words) - 1
             ):
                 chunks.append(current_chunk)
                 current_chunk = []
+                current_chars = 0
+
+        if current_chunk:
+            chunks.append(current_chunk)
 
         event_count = 0
 
@@ -287,34 +351,36 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 continue
 
             chunk_end_abs = chunk[-1]["end"]
-            chunk_end_rel = max(0.0, chunk_end_abs - start_abs)
+            chunk_end_rel = min(duration, max(0.0, chunk_end_abs - start_abs))
 
             if current_idx < len(chunks) - 1:
                 next_start_abs = chunks[current_idx + 1][0]["start"]
-                next_start_rel = max(0.0, next_start_abs - start_abs)
-                if (next_start_rel - chunk_end_rel) < 0.8:
+                next_start_rel = min(duration, max(0.0, next_start_abs - start_abs))
+                if 0.0 <= (next_start_rel - chunk_end_rel) < pause_split_sec:
                     chunk_end_rel = next_start_rel
 
             for i, w in enumerate(chunk):
                 w_start_rel = max(0.0, w["start"] - start_abs)
+                w_end_rel = min(duration, max(w_start_rel, w["end"] - start_abs))
                 if i < len(chunk) - 1:
-                    hl_end_rel = max(0.0, chunk[i + 1]["start"] - start_abs)
+                    next_w_start = min(duration, max(0.0, chunk[i + 1]["start"] - start_abs))
+                    hl_end_rel = min(next_w_start, w_end_rel + 0.35)
                 else:
-                    hl_end_rel = chunk_end_rel
+                    hl_end_rel = min(chunk_end_rel, w_end_rel + 0.35)
 
                 line_str = ""
                 for j, other_w in enumerate(chunk):
                     txt = self._escape_ass_text(other_w["word"].strip())
                     if j == i:
                         line_str += f"{{\\c{COL_YELLOW}}}{txt} "
-                    elif j < i:
-                        line_str += f"{{\\c{COL_WHITE}}}{txt} "
                     else:
                         line_str += f"{{\\c{COL_WHITE}}}{txt} "
 
                 event_start = w_start_rel
                 if hl_end_rel <= event_start:
-                    hl_end_rel = event_start + 0.1
+                    hl_end_rel = min(duration, event_start + 0.1)
+                if hl_end_rel <= event_start:
+                    continue
 
                 events.append(
                     f"Dialogue: 0,{self.fmt_ass_time(event_start)},{self.fmt_ass_time(hl_end_rel)},Default,,0,0,0,,{line_str.strip()}"
@@ -411,11 +477,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         min_dur: float = 18.0,
         max_dur: float = 55.0,
         min_pause_sec: float = 0.35,
+        ideal_dur: Optional[float] = None,
     ) -> float:
         """Find a sentence boundary using punctuation, pauses, and target clip length."""
         if not words:
             return start_sec + max_dur
 
+        target_center = (
+            float(ideal_dur)
+            if ideal_dur is not None
+            else (min_dur + max_dur) / 2.0
+        )
         forbidden_next = {"aber", "doch", "allerdings", "denn", "weil", "obwohl", "sondern", "und"}
         best_end = None
         best_score = -1.0
@@ -439,16 +511,33 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if next_clean in forbidden_next:
                 continue
 
-            # Prefer longer pauses and target clip lengths around 30 seconds
+            # Prefer longer pauses and target clip lengths around target_center
             pause_score = min(pause / min_pause_sec, 3.0)
-            length_penalty = abs(dur - 30.0) * 0.02
+            length_penalty = abs(dur - target_center) * 0.04
             score = pause_score - length_penalty
 
             if pause >= min_pause_sec and score > best_score:
                 best_score = score
                 best_end = w_end
 
-        return (best_end + 0.25) if best_end else min(start_sec + max_dur, words[-1].get("end", start_sec + max_dur))
+        if best_end is not None:
+            return min(best_end + 0.25, start_sec + max_dur)
+
+        # Secondary fallback: last sentence-ending word inside [min_dur, max_dur] even with shorter pause
+        last_punct_end = None
+        for w in words:
+            w_end = w.get("end", 0.0)
+            dur = w_end - start_sec
+            if dur < min_dur:
+                continue
+            if dur > max_dur:
+                break
+            if str(w.get("word", "")).strip().endswith((".", "!", "?")):
+                last_punct_end = w_end
+        if last_punct_end is not None:
+            return min(last_punct_end + 0.20, start_sec + max_dur)
+
+        return min(start_sec + max_dur, words[-1].get("end", start_sec + max_dur))
 
     def snap_end_to_speech_pause(
         self,
@@ -695,3 +784,229 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         except Exception as exc:
             logger.warning(f"Spell-Correction übersprungen: {exc}")
             return words
+
+    @staticmethod
+    def apply_word_replacements(
+        words: List[dict],
+        replacements: List[Any],
+    ) -> List[dict]:
+        """Apply token-indexed replacements ({start_idx, end_idx, replacement}) while
+        preserving monotonic word timestamps for 1:1, merge, and split edits.
+        """
+        if not words or not replacements:
+            return [w.copy() for w in words]
+
+        n = len(words)
+        normalized_ops = []
+        for rep in replacements:
+            if isinstance(rep, dict):
+                s_idx = rep.get("start_idx")
+                e_idx = rep.get("end_idx")
+                text = rep.get("replacement", "")
+            else:
+                s_idx = getattr(rep, "start_idx", None)
+                e_idx = getattr(rep, "end_idx", None)
+                text = getattr(rep, "replacement", "")
+            try:
+                s_idx = int(s_idx)
+                e_idx = int(e_idx)
+            except (TypeError, ValueError):
+                continue
+            new_tokens = str(text or "").strip().split()
+            if not new_tokens or s_idx < 0 or e_idx < s_idx or e_idx >= n:
+                logger.warning(
+                    f"Ungültige Spelling-Ersetzung ignoriert: start_idx={s_idx}, end_idx={e_idx}, text={text!r}"
+                )
+                continue
+            normalized_ops.append((s_idx, e_idx, new_tokens))
+
+        if not normalized_ops:
+            return [w.copy() for w in words]
+
+        normalized_ops.sort(key=lambda op: (op[0], op[1]))
+        non_overlapping = []
+        last_end = -1
+        for s_idx, e_idx, new_tokens in normalized_ops:
+            if s_idx <= last_end:
+                logger.warning(
+                    f"Überlappende Spelling-Ersetzung ignoriert: [{s_idx}..{e_idx}]"
+                )
+                continue
+            non_overlapping.append((s_idx, e_idx, new_tokens))
+            last_end = e_idx
+
+        result: List[dict] = []
+        cursor = 0
+        for s_idx, e_idx, new_tokens in non_overlapping:
+            while cursor < s_idx:
+                result.append(words[cursor].copy())
+                cursor += 1
+
+            span_words = words[s_idx : e_idx + 1]
+            t_start = float(span_words[0]["start"])
+            t_end = float(span_words[-1]["end"])
+            if t_end < t_start:
+                t_end = t_start
+            base_meta = {
+                k: v for k, v in span_words[0].items() if k not in ("word", "start", "end")
+            }
+
+            if len(new_tokens) == 1:
+                # 1:1 or Merge (e.g. "Philippa" + "Brief" -> "Philipperbrief")
+                item = dict(base_meta)
+                item["word"] = new_tokens[0]
+                item["start"] = t_start
+                item["end"] = t_end
+                result.append(item)
+            else:
+                # Split or M:N -> proportional distribution by character length
+                weights = [max(1, len(tok)) for tok in new_tokens]
+                total_w = float(sum(weights))
+                total_dur = max(0.0, t_end - t_start)
+                acc = t_start
+                for k, (tok, w_len) in enumerate(zip(new_tokens, weights)):
+                    tok_start = acc
+                    if k == len(new_tokens) - 1:
+                        tok_end = t_end
+                    else:
+                        tok_end = round(t_start + total_dur * (sum(weights[: k + 1]) / total_w), 4)
+                        tok_end = max(tok_start, min(t_end, tok_end))
+                    item = dict(base_meta)
+                    item["word"] = tok
+                    item["start"] = tok_start
+                    item["end"] = tok_end
+                    result.append(item)
+                    acc = tok_end
+
+            cursor = e_idx + 1
+
+        while cursor < n:
+            result.append(words[cursor].copy())
+            cursor += 1
+
+        # Strict monotonicity & validity invariant check
+        prev_start = -1.0
+        for item in result:
+            s_val = float(item.get("start", -1.0))
+            e_val = float(item.get("end", -1.0))
+            if s_val < 0.0 or e_val < s_val or s_val + 1e-6 < prev_start:
+                logger.warning("Spelling-Re-Alignment verletzte Timestamp-Monotonie; nutze Original.")
+                return [w.copy() for w in words]
+            prev_start = s_val
+
+        return result
+
+    def correct_words_structured(
+        self,
+        words: List[dict],
+        llm: Any,
+        *,
+        summary: str = "",
+    ) -> List[dict]:
+        """Run structured token-indexed ASR spell correction via WordReplacementList."""
+        if not words or llm is None:
+            return [w.copy() for w in words]
+
+        from core.prompts import SPELLING_SYSTEM_PROMPT, SPELLING_USER_PROMPT
+        from core.schemas import WordReplacementList, invoke_structured_json
+
+        indexed_tokens = [
+            {"i": idx, "w": str(w.get("word", "")).strip()}
+            for idx, w in enumerate(words)
+        ]
+        user_p = SPELLING_USER_PROMPT.format(
+            summary=(summary.strip() or "(kein Kontext)"),
+            tokens_json=json.dumps(indexed_tokens, ensure_ascii=False),
+        )
+        try:
+            res = invoke_structured_json(
+                llm,
+                SPELLING_SYSTEM_PROMPT,
+                user_p,
+                WordReplacementList,
+                temp=0.0,
+                max_tokens=2048,
+                step_name="spelling",
+            )
+            if not res or not res.replacements:
+                return [w.copy() for w in words]
+            return self.apply_word_replacements(words, res.replacements)
+        except Exception as exc:
+            logger.warning(f"Strukturierte Spell-Correction übersprungen: {exc}")
+            return [w.copy() for w in words]
+
+    def correct_clip_windows_in_json(
+        self,
+        original_json_path: Path,
+        clip_windows: List[Tuple[float, float]],
+        llm: Any,
+        out_json_path: Path,
+        *,
+        summary: str = "",
+        pad_sec: float = 1.0,
+    ) -> Tuple[List[dict], Optional[Path]]:
+        """Correct WhisperX words inside the finalized clip windows and save a
+        non-destructive copy to ``out_json_path`` for Karaoke ASS rendering.
+        """
+        all_words = self.load_words_from_json(original_json_path)
+        if not all_words or not clip_windows or llm is None:
+            return all_words, None
+
+        updated_words = list(all_words)
+        any_changed = False
+        # Process clip windows in reverse order so slice index replacements stay valid
+        sorted_windows = sorted(clip_windows, key=lambda w: w[0], reverse=True)
+        for win_start, win_end in sorted_windows:
+            lo = max(0.0, float(win_start) - pad_sec)
+            hi = float(win_end) + pad_sec
+            idxs = [
+                idx
+                for idx, w in enumerate(updated_words)
+                if float(w.get("end", 0.0)) > lo and float(w.get("start", 0.0)) < hi
+            ]
+            if not idxs:
+                continue
+            first_i, last_i = idxs[0], idxs[-1]
+            slice_words = updated_words[first_i : last_i + 1]
+            fixed_slice = self.correct_words_structured(
+                slice_words, llm, summary=summary
+            )
+            if fixed_slice != slice_words:
+                updated_words[first_i : last_i + 1] = fixed_slice
+                any_changed = True
+
+        if not any_changed:
+            return updated_words, None
+
+        # Group corrected words into clean WhisperX-compatible segments
+        segments = []
+        current_seg: List[dict] = []
+        for w in updated_words:
+            current_seg.append(w)
+            txt = str(w.get("word", "")).strip()
+            if txt.endswith((".", "!", "?")) or len(current_seg) >= 20:
+                segments.append(
+                    {
+                        "start": float(current_seg[0]["start"]),
+                        "end": float(current_seg[-1]["end"]),
+                        "text": " ".join(str(x.get("word", "")).strip() for x in current_seg),
+                        "words": current_seg,
+                    }
+                )
+                current_seg = []
+        if current_seg:
+            segments.append(
+                {
+                    "start": float(current_seg[0]["start"]),
+                    "end": float(current_seg[-1]["end"]),
+                    "text": " ".join(str(x.get("word", "")).strip() for x in current_seg),
+                    "words": current_seg,
+                }
+            )
+
+        out_json_path.parent.mkdir(parents=True, exist_ok=True)
+        out_json_path.write_text(
+            json.dumps({"segments": segments}, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return updated_words, out_json_path

@@ -3,8 +3,12 @@
 
 import subprocess
 import shlex
+import shutil
+import sys
 import os
 import signal
+import threading
+import time
 from pathlib import Path
 from dataclasses import dataclass
 from typing import List, Optional, Union
@@ -78,22 +82,29 @@ class CommandError(Exception):
 class ProcessRegistry:
     """Trackt aktive Subprozesse für sauberes Beenden."""
     _processes = set()
+    _lock = threading.Lock()
 
     @classmethod
     def register(cls, proc: subprocess.Popen):
-        cls._processes.add(proc)
+        with cls._lock:
+            cls._processes.add(proc)
 
     @classmethod
     def unregister(cls, proc: subprocess.Popen):
-        cls._processes.discard(proc)
+        with cls._lock:
+            cls._processes.discard(proc)
 
     @classmethod
-    def terminate_all(cls):
-        if not cls._processes:
+    def terminate_all(cls, timeout: float = 3.0):
+        with cls._lock:
+            procs = list(cls._processes)
+            cls._processes.clear()
+
+        if not procs:
             return
-        
-        logger.warning(f"Terminating {len(cls._processes)} registered processes...")
-        for proc in list(cls._processes):
+
+        logger.warning(f"Terminating {len(procs)} registered processes...")
+        for proc in procs:
             try:
                 # Versuche die ganze Prozessgruppe zu beenden
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -102,7 +113,37 @@ class ProcessRegistry:
                     proc.terminate()
                 except Exception:
                     pass
-        cls._processes.clear()
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        for proc in procs:
+            if proc.poll() is not None:
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+
+def resolve_venv_binary(binary_name: str) -> str:
+    """Resolve a CLI binary inside the active Python environment's bin dir first."""
+    venv_candidate = Path(sys.executable).parent / binary_name
+    if venv_candidate.exists():
+        return str(venv_candidate)
+    found = shutil.which(binary_name)
+    return found or binary_name
 
 
 def _get_cuda_env(base_env: Optional[dict] = None) -> dict:

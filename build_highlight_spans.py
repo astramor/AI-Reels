@@ -8,14 +8,19 @@ build_highlight_spans.py (ULTIMATE HYBRID EDITION)
 - PROMPTS: Vollständig isolierte Prompts für Ollama und Gemini!
 """
 
-import argparse, pathlib, re, json, yaml, difflib, math
+import argparse, os, pathlib, re, json, yaml, difflib, math
 from datetime import datetime
 from typing import Optional
 import srt
 from core.time_utils import parse_time_to_seconds, seconds_to_hms, seconds_to_hms_ms, hms_to_seconds
-from core.llm_client import UnifiedLLM, clean_thinking
+from core.config import load_dotenv_into_environ
+from core.llm_client import UnifiedLLM, clean_thinking, set_step_llm_override
 from core.artifacts import generate_review_preview_html, save_json
 from core.prompts import (
+    BATCH_CONTENT_SYSTEM_PROMPT,
+    BATCH_CONTENT_USER_PROMPT,
+    CUTTER_SYSTEM_PROMPT,
+    CUTTER_USER_PROMPT,
     GEMINI_BATCH_SYSTEM_PROMPT,
     GEMINI_BATCH_USER_TEMPLATE,
     GEMINI_PROMPT_CAPTION_FRIDAY,
@@ -27,6 +32,12 @@ from core.prompts import (
     OLLAMA_PROMPT_TABLOID_TRANSFORM,
     SCORE_SYSTEM_PROMPT,
     SCORE_USER_PROMPT,
+)
+from core.schemas import (
+    BatchReelContent,
+    CandidateScoreList,
+    ClipCutResult,
+    invoke_structured_json,
 )
 from core.span_contract import (
     ClipSpan,
@@ -88,6 +99,21 @@ def apply_cli_model_overrides(config, args):
         config["gemini_model_explicit"] = True
         if provider == "gemini":
             config["model_explicit"] = True
+    if getattr(args, "openai_api_key", None):
+        config["openai_api_key"] = args.openai_api_key
+        config["openai_api_key_explicit"] = True
+
+    step_flag_map = (
+        ("titles", "title_model"),
+        ("scoring", "scoring_model"),
+        ("cutting", "cutting_model"),
+        ("captions", "caption_model"),
+    )
+    for step_name, attr in step_flag_map:
+        step_model = getattr(args, attr, None)
+        if step_model:
+            set_step_llm_override(config, step_name, model=step_model, explicit=True)
+
     return config
 
 # ====================== PROMPTS (zentral aus core/prompts.py) ======================
@@ -142,27 +168,284 @@ def load_srt(path):
     return list(srt.parse(pathlib.Path(path).read_text(encoding="utf-8")))
 
 
-def collect_context_timed(subs, start_s, duration=60):
+def _format_rel_sec(delta: float) -> str:
+    sec = int(round(delta))
+    return f"+{sec}s" if sec >= 0 else f"{sec}s"
+
+
+def collect_context_timed(
+    subs,
+    start_s,
+    duration=60,
+    *,
+    pre_sec: float = 0.0,
+    show_relative: bool = False,
+):
+    """Collect timed subtitle cues around ``start_s``.
+
+    When ``pre_sec > 0`` or ``show_relative=True``, includes cues before and after
+    ``start_s`` with signed relative second offsets and marks the anchor cue so
+    LLMs can cut bidirectionally without subtracting clock timestamps.
+    """
     buf = []
+    window_start = max(0.0, float(start_s) - max(0.0, float(pre_sec)))
+    window_end = float(start_s) + float(duration)
+    anchor_marked = False
+
     for s in subs:
-        if s.end.total_seconds() < start_s:
+        cue_start = s.start.total_seconds()
+        cue_end = s.end.total_seconds()
+        if cue_end < window_start:
             continue
-        if s.start.total_seconds() > start_s + duration:
+        if cue_start > window_end:
             break
-        buf.append(f"[{seconds_to_hms(s.end.total_seconds())}] {s.content.strip()}")
+        text = re.sub(r"\s+", " ", s.content.replace("\n", " ").strip())
+        if not text:
+            continue
+        if show_relative or pre_sec > 0.0:
+            rel_s = _format_rel_sec(cue_start - start_s)
+            rel_e = _format_rel_sec(cue_end - start_s)
+            is_anchor = (not anchor_marked) and (cue_start - 0.5 <= start_s <= cue_end + 0.5)
+            marker = "<<< ANKER >>> " if is_anchor else ""
+            if is_anchor:
+                anchor_marked = True
+            buf.append(
+                f"[{seconds_to_hms_ms(cue_start)} -> {seconds_to_hms_ms(cue_end)} | {rel_s}..{rel_e}] "
+                f"{marker}{text}"
+            )
+        else:
+            buf.append(f"[{seconds_to_hms(cue_end)}] {text}")
     return "\n".join(buf)
+
+
+def _validate_cue_boundary(
+    subs,
+    target_sec: float,
+    *,
+    is_end: bool,
+    tol: float = 1.5,
+) -> Optional[float]:
+    """Validate an LLM-chosen timestamp against real SRT cue boundaries.
+
+    Returns the exact or nearest real cue start/end within ``tol`` seconds, or
+    ``None`` when the LLM fabricated a timestamp outside any real cue boundary.
+    """
+    if not subs:
+        return target_sec
+    best_val: Optional[float] = None
+    best_diff = float("inf")
+    for s in subs:
+        boundary = s.end.total_seconds() if is_end else s.start.total_seconds()
+        diff = abs(boundary - target_sec)
+        if diff < best_diff:
+            best_diff = diff
+            best_val = boundary
+    if best_val is not None and best_diff <= tol:
+        return best_val
+    return None
+
+
+def resolve_prosodic_end_under_max(
+    subs,
+    words,
+    processor: SubtitleProcessor,
+    start_s: float,
+    *,
+    min_dur: float,
+    max_dur: float,
+    ideal_dur: Optional[float] = None,
+) -> float:
+    """Find the best natural sentence ending strictly within [min_dur, max_dur]."""
+    target_center = float(ideal_dur) if ideal_dur is not None else (min_dur + max_dur) / 2.0
+    if words:
+        return processor.find_prosodic_smart_end(
+            words,
+            start_s,
+            min_dur=min_dur,
+            max_dur=max_dur,
+            ideal_dur=target_center,
+        )
+
+    best_end = None
+    best_dist = float("inf")
+    for s in subs:
+        s_end = s.end.total_seconds()
+        dur = s_end - start_s
+        if dur < min_dur:
+            continue
+        if dur > max_dur:
+            break
+        if _ends_with_real_sentence(s.content):
+            dist = abs(dur - target_center)
+            if dist < best_dist:
+                best_dist = dist
+                best_end = s_end
+    if best_end is not None:
+        return best_end
+    return start_s + min(max_dur, max(min_dur, target_center))
+
+
+def cut_clip_bidirectionally(
+    subs,
+    words,
+    processor: SubtitleProcessor,
+    anchor_s: float,
+    description: str,
+    cutting_llm,
+    *,
+    min_s: float,
+    max_s: float,
+    ideal_min_s: float,
+    ideal_max_s: float,
+    media_duration: Optional[float] = None,
+    min_allowed_start: float = 0.0,
+    pre_sec: float = 18.0,
+) -> tuple[float, float]:
+    """Determine (start_s, end_s) around ``anchor_s`` with bidirectional LLM cutting
+    and prosodic fallback under ``max_s`` instead of hard mid-sentence clamping.
+    """
+    start_s = max(float(min_allowed_start), float(anchor_s))
+    end_s: Optional[float] = None
+    ideal_dur = (float(ideal_min_s) + float(ideal_max_s)) / 2.0
+    effective_pre = max(0.0, min(float(pre_sec), start_s - float(min_allowed_start)))
+
+    if cutting_llm:
+        use_structured = bool(
+            getattr(cutting_llm, "is_cloud_llm", False) and hasattr(cutting_llm, "chat_json")
+        )
+        if use_structured:
+            ctx_bidir = collect_context_timed(
+                subs,
+                anchor_s,
+                max_s + 8.0,
+                pre_sec=effective_pre,
+                show_relative=True,
+            )
+            sys_p = CUTTER_SYSTEM_PROMPT.format(
+                min_s=int(min_s),
+                max_s=int(max_s),
+                ideal_min_s=int(ideal_min_s),
+                ideal_max_s=int(ideal_max_s),
+            )
+            user_p = CUTTER_USER_PROMPT.format(
+                min_s=int(min_s),
+                max_s=int(max_s),
+                ideal_min_s=int(ideal_min_s),
+                ideal_max_s=int(ideal_max_s),
+                description=description,
+                context=ctx_bidir,
+            )
+            try:
+                cut_res = invoke_structured_json(
+                    cutting_llm,
+                    sys_p,
+                    user_p,
+                    ClipCutResult,
+                    temp=0.1,
+                    max_tokens=512,
+                    step_name="cutting",
+                )
+            except Exception as exc:
+                print(f"⚠️ Strukturiertes Cutting fehlgeschlagen, nutze Fallback: {exc}")
+                cut_res = None
+
+            if cut_res is not None:
+                cand_start = extract_timestamp_from_llm_response(cut_res.start)
+                cand_end = extract_timestamp_from_llm_response(cut_res.end)
+                if cand_start is not None:
+                    cand_start = _validate_cue_boundary(subs, cand_start, is_end=False)
+                if cand_end is not None:
+                    cand_end = _validate_cue_boundary(subs, cand_end, is_end=True)
+                if (
+                    cand_start is not None
+                    and cand_end is not None
+                    and cand_end > cand_start
+                    and cand_start >= max(float(min_allowed_start), anchor_s - effective_pre - 2.0)
+                    and cand_start <= anchor_s + 5.0
+                ):
+                    start_s = cand_start
+                    end_s = cand_end
+
+        if end_s is None and hasattr(cutting_llm, "chat"):
+            ctx_timed = collect_context_timed(
+                subs,
+                start_s,
+                max_s + 8.0,
+                pre_sec=0.0,
+                show_relative=True,
+            )
+            end_resp = cutting_llm.chat(
+                "Cutter",
+                PROMPT_PICK_END.format(
+                    min_s=int(min_s), max_s=int(max_s), context=ctx_timed
+                ),
+                temp=0.1,
+                max_tokens=128,
+            )
+            parsed_end = extract_timestamp_from_llm_response(end_resp)
+            if parsed_end is not None:
+                parsed_end = _validate_cue_boundary(subs, parsed_end, is_end=True)
+            if parsed_end is not None and parsed_end > start_s:
+                end_s = parsed_end
+
+    # Acoustic start snap & filler trimming (bounded by min_allowed_start)
+    if words:
+        snapped_start = processor.snap_start_to_sentence_begin(words, start_s)
+        snapped_start = processor.trim_leading_fillers(words, snapped_start)
+        if snapped_start >= float(min_allowed_start):
+            start_s = snapped_start
+
+    effective_max_dur = (
+        min(float(max_s), float(media_duration) - start_s)
+        if media_duration is not None
+        else float(max_s)
+    )
+
+    # Prosodic fallback whenever end is missing, over max_s, or under min_s
+    if (
+        end_s is None
+        or (end_s - start_s) > effective_max_dur + 1e-6
+        or (end_s - start_s) < float(min_s) - 1e-6
+    ):
+        if effective_max_dur >= float(min_s):
+            end_s = resolve_prosodic_end_under_max(
+                subs,
+                words,
+                processor,
+                start_s,
+                min_dur=float(min_s),
+                max_dur=effective_max_dur,
+                ideal_dur=ideal_dur,
+            )
+        else:
+            end_s = start_s + max(0.5, effective_max_dur)
+
+    # Pause snap within [min_s, effective_max_dur] + final safety rail
+    if words and effective_max_dur >= float(min_s):
+        end_s = processor.snap_end_to_speech_pause(
+            words,
+            chosen_end=end_s,
+            start_sec=start_s,
+            min_duration=float(min_s),
+            max_duration=effective_max_dur,
+        )
+    end_s = clamp_end_to_max(start_s, end_s, float(max_s), media_duration)
+    return start_s, end_s
 
 
 def get_next_sunday_info(yaml_path):
     defaults = {
         "date": "diesen Sonntag, 10:00 Uhr",
-        "prediger": "unserem Team",
+        "prediger": "",
         "thema": "",
-        "specials": "Gute Musik & Kaffee",
+        "specials": "",
+        "has_real_data": False,
     }
     if not yaml_path:
+        print("⚠️ Hinweis: Kein --church-yaml angegeben – Friday-Captions nutzen neutrale Einladung ohne Platzhalter-Fakten.")
         return defaults
     if not yaml_path.exists():
+        print(f"⚠️ Hinweis: Church-YAML nicht gefunden ({yaml_path}) – Friday-Captions nutzen neutrale Einladung ohne Platzhalter-Fakten.")
         return defaults
 
     try:
@@ -184,6 +467,7 @@ def get_next_sunday_info(yaml_path):
 
                 if srv_date.date() >= now.date():
                     info = defaults.copy()
+                    info["has_real_data"] = True
                     info["date"] = f"Sonntag, {raw_date}., {t.get('time', '10:00')} Uhr"
                     if t.get("prediger"):
                         info["prediger"] = t["prediger"]
@@ -198,11 +482,115 @@ def get_next_sunday_info(yaml_path):
                     if specs:
                         info["specials"] = " + ".join(specs)
                     return info
-            except:
+            except Exception:
                 continue
     except Exception as e:
-        print(f"⚠️ Fehler beim Lesen der besuchen.md: {e}")
+        print(f"⚠️ Fehler beim Lesen von {yaml_path}: {e}")
     return defaults
+
+
+def extract_clip_transcript(subs, words, start_s: float, end_s: float) -> str:
+    """Extract the full spoken text for a finalized clip interval [start_s, end_s]."""
+    if words:
+        clip_words = [
+            str(w.get("word", "")).strip()
+            for w in words
+            if w.get("end", 0.0) > start_s and w.get("start", 0.0) < end_s
+        ]
+        joined = " ".join(tok for tok in clip_words if tok).strip()
+        if joined:
+            return joined
+    cue_texts = []
+    for s in subs:
+        if s.end.total_seconds() <= start_s or s.start.total_seconds() >= end_s:
+            continue
+        cleaned = re.sub(r"\s+", " ", s.content.replace("\n", " ").strip())
+        if cleaned:
+            cue_texts.append(cleaned)
+    return " ".join(cue_texts).strip()
+
+
+def llm_generate_batch_reel_content(
+    llm,
+    cut_clips: list[dict],
+    summary: str,
+    next_sunday_info: dict,
+    *,
+    title_min: int = 3,
+    title_max: int = 6,
+) -> dict[int, dict]:
+    """Generate titles, Monday captions, and Friday captions for ALL finalized clips
+    in a single structured cloud batch call using each clip's full spoken transcript.
+    """
+    content_llm = _step_llm(llm, "captions")
+    if (
+        not content_llm
+        or not cut_clips
+        or not getattr(content_llm, "is_cloud_llm", False)
+        or not hasattr(content_llm, "chat_json")
+    ):
+        return {}
+
+    t_min = max(2, int(title_min))
+    t_max = max(t_min, int(title_max))
+    clips_payload = [
+        {
+            "id": clip["id"],
+            "start": seconds_to_hms_ms(clip["start"]),
+            "end": seconds_to_hms_ms(clip["end"]),
+            "duration_sec": round(clip["end"] - clip["start"], 1),
+            "transcript": clip["transcript"] or clip["description"],
+        }
+        for clip in cut_clips
+    ]
+    sys_p = BATCH_CONTENT_SYSTEM_PROMPT.format(
+        title_min=t_min,
+        title_max=t_max,
+        clip_count=len(clips_payload),
+    )
+    user_p = BATCH_CONTENT_USER_PROMPT.format(
+        clip_count=len(clips_payload),
+        summary=(summary.strip() or "(keine Zusammenfassung verfügbar)"),
+        sunday_info_json=json.dumps(next_sunday_info, ensure_ascii=False, indent=2),
+        clips_json=json.dumps(clips_payload, ensure_ascii=False, indent=2),
+    )
+    try:
+        batch = invoke_structured_json(
+            content_llm,
+            sys_p,
+            user_p,
+            BatchReelContent,
+            temp=0.4,
+            max_tokens=8192,
+            step_name="captions",
+        )
+    except Exception as exc:
+        print(f"⚠️ Batch-Content-Request fehlgeschlagen, nutze Einzel-Fallback: {exc}")
+        return {}
+
+    if not batch or not batch.reels:
+        return {}
+
+    results: dict[int, dict] = {}
+    for reel in batch.reels:
+        cleaned_title = clean_title_final(reel.title)
+        if cleaned_title and cleaned_title[-1] not in ".!":
+            cleaned_title = cleaned_title.rstrip("?") + "!"
+        results[reel.id] = {
+            "title": cleaned_title or "Clip Highlight.",
+            "hook": reel.hook,
+            "topic": reel.topic,
+            "reason": reel.reason,
+            "monday": {
+                "headline": reel.monday_caption.headline.strip(),
+                "body": reel.monday_caption.body.strip(),
+            },
+            "friday": {
+                "headline": reel.friday_caption.headline.strip(),
+                "body": reel.friday_caption.body.strip(),
+            },
+        }
+    return results
 
 
 # --- LONGLIST PARSER ---
@@ -241,8 +629,15 @@ def parse_highlights_json(path):
         start = parse_time_to_seconds(item.get("start", 0.0))
         title = str(item.get("title", "")).strip()
         reason = str(item.get("reason", "")).strip()
-        text = f"{title}: {reason}" if reason else title
-        entries.append({"sec": start, "text": text})
+        if reason and reason.lower() != title.lower():
+            text = f"{title}: {reason}" if title else reason
+        else:
+            text = title or reason
+        entry = {"sec": start, "text": text}
+        for meta_key in ("category", "topic", "confidence"):
+            if item.get(meta_key) is not None:
+                entry[meta_key] = item[meta_key]
+        entries.append(entry)
     return entries
 
 
@@ -275,9 +670,18 @@ def _position_label(sec, total_duration):
     return "Schluss"
 
 
-def score_candidates_with_llm(entries, total_duration, llm):
+def _step_llm(llm, step_name: str):
+    if llm is None:
+        return None
+    if hasattr(llm, "for_step"):
+        return llm.for_step(step_name)
+    return llm
+
+
+def score_candidates_with_llm(entries, total_duration, llm, summary: str = ""):
     """Score all candidates in one structured JSON batch request."""
-    if not llm or not entries:
+    scoring_llm = _step_llm(llm, "scoring")
+    if not scoring_llm or not entries:
         return None
 
     clips = []
@@ -290,34 +694,29 @@ def score_candidates_with_llm(entries, total_duration, llm):
         })
 
     prompt = SCORE_USER_PROMPT.format(
-        clips_json=json.dumps(clips, ensure_ascii=False, indent=2)
+        summary=(summary.strip() or "(keine Zusammenfassung verfügbar)"),
+        clips_json=json.dumps(clips, ensure_ascii=False, indent=2),
     )
 
     try:
-        raw = llm.chat_json(SCORE_SYSTEM_PROMPT, prompt)
-        if not raw:
-            return None
-
-        data = json.loads(raw)
-        if isinstance(data, list):
-            score_items = data
-        elif isinstance(data, dict):
-            score_items = data.get("scores", [])
-        else:
+        parsed = invoke_structured_json(
+            scoring_llm,
+            SCORE_SYSTEM_PROMPT,
+            prompt,
+            CandidateScoreList,
+            temp=0.2,
+            max_tokens=1024,
+            step_name="scoring",
+        )
+        if parsed is None:
             return None
 
         scores = {}
-        for item in score_items:
-            if not isinstance(item, dict):
-                continue
-            try:
-                cid = int(item["id"])
-                hook = max(1, min(10, int(item["hook_strength"])))
-                clarity = max(1, min(10, int(item["standalone_clarity"])))
-                value = max(1, min(10, int(item["emotional_or_practical_value"])))
-            except (KeyError, TypeError, ValueError):
-                continue
-            scores[cid] = hook + clarity + value
+        for item in parsed.scores:
+            total = item.hook_strength + item.standalone_clarity + item.emotional_or_practical_value
+            if item.duplicate_of_id is not None and item.duplicate_of_id != item.id:
+                total = max(1, total - 12)
+            scores[item.id] = total
 
         return scores or None
     except Exception as e:
@@ -377,12 +776,13 @@ def balance_highlights_from_data(
     target_count,
     llm=None,
     min_gap_sec=30,
+    summary: str = "",
 ):
     if not entries or target_count <= 0:
         return []
 
     entries.sort(key=lambda x: x["sec"])
-    scores = score_candidates_with_llm(entries, total_duration, llm)
+    scores = score_candidates_with_llm(entries, total_duration, llm, summary=summary)
     if not scores:
         return _fallback_balance(
             entries, total_duration, target_count, min_gap_sec=min_gap_sec
@@ -391,50 +791,37 @@ def balance_highlights_from_data(
     selected = []
     selected_secs = []
     used_indices = set()
-    sector_size = total_duration / target_count
+    covered_sectors = set()
+    sector_size = (total_duration / target_count) if total_duration > 0 else 0.0
+    diversity_bonus = 2.0
 
-    for i in range(target_count):
-        sector_start = i * sector_size
-        sector_end = (i + 1) * sector_size
+    def _sector_of(sec: float) -> int:
+        if sector_size <= 0:
+            return 0
+        return min(target_count - 1, max(0, int(sec // sector_size)))
 
-        candidates = []
+    for _ in range(target_count):
+        eligible = []
         for idx, e in enumerate(entries):
             if idx in used_indices:
                 continue
-            if sector_start <= e["sec"] < sector_end:
-                candidates.append((idx, e))
+            if not all(abs(e["sec"] - s) >= min_gap_sec for s in selected_secs):
+                continue
+            base_score = float(scores.get(idx + 1, 0))
+            sec_id = _sector_of(e["sec"])
+            eff_score = base_score + (diversity_bonus if sec_id not in covered_sectors else 0.0)
+            eligible.append((eff_score, base_score, -e["sec"], idx, e, sec_id))
 
-        # Highest LLM score first, then earlier position as tie-breaker.
-        candidates.sort(key=lambda item: (-scores.get(item[0] + 1, 0), item[1]["sec"]))
+        if not eligible:
+            break
 
-        chosen = None
-        for idx, e in candidates:
-            if all(abs(e["sec"] - s) >= min_gap_sec for s in selected_secs):
-                chosen = (idx, e)
-                break
-
-        if chosen is None:
-            remaining = [
-                (idx, e)
-                for idx, e in enumerate(entries)
-                if idx not in used_indices
-            ]
-            remaining.sort(
-                key=lambda item: (
-                    -scores.get(item[0] + 1, 0),
-                    abs(item[1]["sec"] - sector_start),
-                )
-            )
-            for idx, e in remaining:
-                if all(abs(e["sec"] - s) >= min_gap_sec for s in selected_secs):
-                    chosen = (idx, e)
-                    break
-
-        if chosen is not None:
-            idx, e = chosen
-            selected.append(e)
-            used_indices.add(idx)
-            selected_secs.append(e["sec"])
+        # Highest effective score first, then raw LLM score, then earlier timestamp.
+        eligible.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        _, _, _, best_idx, best_entry, best_sector = eligible[0]
+        selected.append(best_entry)
+        used_indices.add(best_idx)
+        selected_secs.append(best_entry["sec"])
+        covered_sectors.add(best_sector)
 
     return sorted(selected, key=lambda x: x["sec"])
 
@@ -539,6 +926,7 @@ def parse_llm_response(raw_text, default_headline):
 
 
 def llm_generate_posts(llm, title, context, next_sunday_info):
+    caption_llm = _step_llm(llm, "captions")
     res = {
         "monday": {"headline": title, "body": "Link in Bio."},
         "friday": {"headline": title, "body": "Wir sehen uns Sonntag!"},
@@ -546,27 +934,27 @@ def llm_generate_posts(llm, title, context, next_sunday_info):
 
     # 1. WEICHE: Den richtigen Prompt anhand des Modells wählen
     prompt_monday = (
-        GEMINI_PROMPT_CAPTION_MONDAY if llm.is_cloud_llm else OLLAMA_PROMPT_CAPTION_MONDAY
+        GEMINI_PROMPT_CAPTION_MONDAY if caption_llm.is_cloud_llm else OLLAMA_PROMPT_CAPTION_MONDAY
     )
     prompt_friday = (
-        GEMINI_PROMPT_CAPTION_FRIDAY if llm.is_cloud_llm else OLLAMA_PROMPT_CAPTION_FRIDAY
+        GEMINI_PROMPT_CAPTION_FRIDAY if caption_llm.is_cloud_llm else OLLAMA_PROMPT_CAPTION_FRIDAY
     )
 
     sys_role_m = (
         "Du bist ein eleganter Copywriter."
-        if llm.is_cloud_llm
+        if caption_llm.is_cloud_llm
         else "Du bist Social Media Manager."
     )
     sys_role_f = (
         "Du bist ein eleganter Copywriter."
-        if llm.is_cloud_llm
+        if caption_llm.is_cloud_llm
         else "Du bist Community Manager."
     )
 
     # Monday
     try:
         m_prompt = prompt_monday.format(title=title, context=context)
-        m_raw = llm.chat(sys_role_m, m_prompt, temp=0.4)
+        m_raw = caption_llm.chat(sys_role_m, m_prompt, temp=0.4)
         h, b = parse_llm_response(m_raw, title)
         res["monday"] = {"headline": h, "body": b}
     except Exception as e:
@@ -581,7 +969,7 @@ def llm_generate_posts(llm, title, context, next_sunday_info):
             next_topic=next_sunday_info["thema"],
             next_specials=next_sunday_info["specials"],
         )
-        f_raw = llm.chat(sys_role_f, f_prompt, temp=0.3)
+        f_raw = caption_llm.chat(sys_role_f, f_prompt, temp=0.3)
         h, b = parse_llm_response(f_raw, title)
         res["friday"] = {"headline": h, "body": b}
     except Exception as e:
@@ -602,15 +990,20 @@ def main():
     ap.add_argument("--transcription-json")
     ap.add_argument("--target-count", type=int, default=6)
     ap.add_argument("--target-min", type=int, default=15)
-    ap.add_argument("--target-max", type=int, default=60)
-    ap.add_argument("--min-gap-sec", type=int, default=30)
+    ap.add_argument("--target-max", type=int, default=32)
+    ap.add_argument("--span-target-min", type=int, default=None)
+    ap.add_argument("--span-target-max", type=int, default=None)
+    ap.add_argument("--min-gap-sec", type=int, default=75)
+    ap.add_argument("--spelling-mode", choices=("off", "clips", "sermon"), default=None)
     ap.add_argument("--llm-titles", action="store_true")
     ap.add_argument("--no-llm", action="store_true")
 
+    ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--llm-model", default=None)
     ap.add_argument("--llm-provider", default=None)
     ap.add_argument("--gemini-api-key", default=None)
     ap.add_argument("--openrouter-api-key", default=None)
+    ap.add_argument("--openai-api-key", default=None)
     ap.add_argument("--gemini-model", default=None)
 
     ap.add_argument("--title-min")
@@ -618,16 +1011,21 @@ def main():
     ap.add_argument("--church-yaml")
     ap.add_argument("--end-boundary")
     ap.add_argument("--end-forward-tol")
-    ap.add_argument("--title-model")
+    ap.add_argument("--title-model", default=None)
+    ap.add_argument("--scoring-model", default=None)
+    ap.add_argument("--cutting-model", default=None)
+    ap.add_argument("--caption-model", default=None)
     ap.add_argument("--force", action="store_true")
 
     args = ap.parse_args()
+    load_dotenv_into_environ()
 
     # 1. Config aus der Datei laden
     config = {}
-    if pathlib.Path("config.yaml").exists():
+    config_file = pathlib.Path(args.config)
+    if config_file.exists():
         config = (
-            yaml.safe_load(pathlib.Path("config.yaml").read_text(encoding="utf-8"))
+            yaml.safe_load(config_file.read_text(encoding="utf-8"))
             or {}
         )
 
@@ -635,7 +1033,7 @@ def main():
     config = apply_cli_model_overrides(config, args)
 
     if "llm_provider" not in config:
-        config["llm_provider"] = "ollama"
+        config["llm_provider"] = os.getenv("LLM_PROVIDER", "ollama")
 
     use_llm = not args.no_llm
 
@@ -694,6 +1092,13 @@ def main():
         print("❌ Keine Highlights gefunden. Abbruch.")
         return
 
+    summary_path = hl_path.parent / "summary.md"
+    summary_text = (
+        summary_path.read_text(encoding="utf-8").strip()
+        if summary_path.exists()
+        else ""
+    )
+
     print(f"Wähle {args.target_count} beste Clips aus {len(entries)} Kandidaten...")
     selected_entries = balance_highlights_from_data(
         entries,
@@ -701,20 +1106,20 @@ def main():
         args.target_count,
         llm=llm,
         min_gap_sec=args.min_gap_sec,
+        summary=summary_text,
     )
 
     # Sunday Info laden
     next_sunday = get_next_sunday_info(
         pathlib.Path(args.church_yaml) if args.church_yaml else None
     )
-    if args.church_yaml:
+    if args.church_yaml and next_sunday.get("has_real_data"):
         print(
             f"ℹ️  Infos für Sonntag geladen: {next_sunday['date']} (Thema: '{next_sunday['thema']}')"
         )
 
     lines, spans, captions_output = [], [], []
     accepted_spans: list[ClipSpan] = []
-    generated_gemini_titles = {}
 
     out_md_path = pathlib.Path(args.out_md)
     checkpoint_path = out_md_path.parent / "reel_spans.checkpoint.json"
@@ -730,37 +1135,24 @@ def main():
         except Exception:
             checkpoint_clips = {}
 
-    # --- CLOUD BATCH VERARBEITUNG FÜR TITEL (Gemini / OpenAI / OpenRouter) ---
-    if llm and llm.is_cloud_llm and args.llm_titles:
-        print(f"🚀 Sende Batch-Request für alle Titel an {llm.provider}...")
-        clips_text = "".join(
-            [
-                f"\nCLIP {i}:\n{item['text']}\n---"
-                for i, item in enumerate(selected_entries, 1)
-            ]
-        )
-        full_prompt = GEMINI_BATCH_USER_TEMPLATE.format(clips_text=clips_text)
-        try:
-            json_str = llm.chat_json(GEMINI_BATCH_SYSTEM_PROMPT, full_prompt)
-        except Exception as e:
-            print(f"❌ Batch-Titel-Request fehlgeschlagen: {e}")
-            json_str = None
+    title_llm = _step_llm(llm, "titles")
+    cutting_llm = _step_llm(llm, "cutting")
+    title_min = int(args.title_min) if args.title_min is not None else int(config.get("title_min", 3))
+    title_max = int(args.title_max) if args.title_max is not None else int(config.get("title_max", 6))
 
-        if json_str:
-            try:
-                data_list = json.loads(
-                    json_str.replace("```json", "").replace("```", "").strip()
-                )
-                if isinstance(data_list, dict):
-                    data_list = data_list.get("titles", data_list.get("clips", []))
-                for item in data_list:
-                    if isinstance(item, dict) and "id" in item:
-                        generated_gemini_titles[int(item["id"])] = clean_title_final(
-                            item.get("title", "")
-                        )
-            except Exception as e:
-                print(f"❌ JSON Parse Error: {e}")
+    # --- SCHRITT 1: ERST ALLE FINALEN SCHNITTFENSTER BESTIMMEN (kein blindes Titeling) ---
+    ideal_min_s = int(
+        args.span_target_min
+        if args.span_target_min is not None
+        else config.get("span_target_min", max(args.target_min, min(20, args.target_max - 4)))
+    )
+    ideal_max_s = int(
+        args.span_target_max
+        if args.span_target_max is not None
+        else config.get("span_target_max", min(args.target_max, max(ideal_min_s + 2, 28)))
+    )
 
+    prepared_clips: list[dict] = []
     for i, item in enumerate(selected_entries, 1):
         start_s = item["sec"]
         description = item["text"]
@@ -782,89 +1174,38 @@ def main():
                 )
                 ensure_no_finalized_overlap(accepted_spans + [final_span])
                 accepted_spans.append(final_span)
-                posts = {
-                    "monday": cached_clip.get("monday", {"headline": c_title, "body": ""}),
-                    "friday": cached_clip.get("friday", {"headline": c_title, "body": ""}),
-                }
-                lines.append(
-                    f"- [{seconds_to_hms_ms(final_span.start)} -> {seconds_to_hms_ms(final_span.end)}] {c_title}"
+                prepared_clips.append(
+                    {
+                        "id": i,
+                        "cp_key": cp_key,
+                        "start": final_span.start,
+                        "end": final_span.end,
+                        "description": description,
+                        "cached": cached_clip,
+                    }
                 )
-                spans.append(cached_clip)
-                md_block = (
-                    f"### Reel {i}: {c_title}\n"
-                    f"**Clip:** {seconds_to_hms_ms(final_span.start)} - {seconds_to_hms_ms(final_span.end)}\n\n"
-                    f"#### 🗓️ MONDAY\n"
-                    f"**Headline:** {posts['monday']['headline']}\n\n"
-                    f"{posts['monday']['body']}\n\n"
-                    f"#### ⛪ FRIDAY\n"
-                    f"**Headline:** {posts['friday']['headline']}\n\n"
-                    f"{posts['friday']['body']}\n\n"
-                    f"---\n"
-                )
-                captions_output.append(md_block)
-                print(f"   ♻️  Clip {i} aus Checkpoint übernommen: {c_title}")
                 continue
             except SpanValidationError:
                 pass
 
-        # A.0 ACOUSTIC START SNAP & FILLER TRIMMING (only when WhisperX words are available)
-        if words:
-            start_s = processor.snap_start_to_sentence_begin(words, start_s)
-            start_s = processor.trim_leading_fillers(words, start_s)
+        min_allowed_start = (
+            max((sp.end + 0.5 for sp in accepted_spans if sp.end <= start_s + 2.0), default=0.0)
+        )
+        start_s, end_s = cut_clip_bidirectionally(
+            subs,
+            words,
+            processor,
+            anchor_s=start_s,
+            description=description,
+            cutting_llm=cutting_llm,
+            min_s=args.target_min,
+            max_s=args.target_max,
+            ideal_min_s=ideal_min_s,
+            ideal_max_s=ideal_max_s,
+            media_duration=media_duration,
+            min_allowed_start=min_allowed_start,
+        )
 
-        # A. SMART CUT (Narrative Arc End Detection for all LLM providers)
-        end_s: Optional[float] = None
-        if llm:
-            ctx_timed = collect_context_timed(subs, start_s, args.target_max + 10)
-            end_resp = llm.chat(
-                "Cutter",
-                PROMPT_PICK_END.format(
-                    min_s=args.target_min, max_s=args.target_max, context=ctx_timed
-                ),
-                temp=0.1,
-                max_tokens=20,
-            )
-            parsed_end = extract_timestamp_from_llm_response(end_resp)
-            if parsed_end is not None and parsed_end > start_s:
-                end_s = parsed_end
-
-        if end_s is None:
-            if words:
-                end_s = processor.find_prosodic_smart_end(
-                    words,
-                    start_s,
-                    min_dur=args.target_min,
-                    max_dur=args.target_max,
-                )
-            else:
-                for s in subs:
-                    s_end = s.end.total_seconds()
-                    if s_end > start_s + args.target_max:
-                        break
-                    if s_end >= start_s + args.target_min and _ends_with_real_sentence(s.content):
-                        end_s = s_end
-                        break
-            if end_s is None:
-                end_s = start_s + min(args.target_max, max(args.target_min, 30.0))
-
-        # A.2 PAUSE-SAFE CLAMPING & ACOUSTIC PAUSE SNAP
-        end_s = clamp_end_to_max(start_s, end_s, args.target_max, media_duration)
-        if words:
-            effective_max_dur = (
-                min(args.target_max, media_duration - start_s)
-                if media_duration is not None
-                else args.target_max
-            )
-            if effective_max_dur >= args.target_min:
-                end_s = processor.snap_end_to_speech_pause(
-                    words,
-                    chosen_end=end_s,
-                    start_sec=start_s,
-                    min_duration=args.target_min,
-                    max_duration=effective_max_dur,
-                )
-
-        # A.3 FINAL VALIDATION: clamp over-long ends, reject impossible or overlapping spans.
         try:
             final_span = finalize_clip_span(
                 start_s,
@@ -879,29 +1220,122 @@ def main():
             print(f"⚠️ Clip {i} verworfen: {e}")
             continue
         accepted_spans.append(final_span)
-        start_s = final_span.start
-        end_s = final_span.end
+        prepared_clips.append(
+            {
+                "id": i,
+                "cp_key": cp_key,
+                "start": final_span.start,
+                "end": final_span.end,
+                "description": description,
+                "cached": None,
+            }
+        )
 
-        # B. TITLE GENERATION
-        title = "Clip Highlight"
-        if llm and i in generated_gemini_titles and generated_gemini_titles[i]:
-            title = generated_gemini_titles[i]
-        elif llm and llm.is_cloud_llm and args.llm_titles:
-            title = clean_title_final(description) or (" ".join(description.split()[:5]) + ".")
-        elif llm:
-            title = llm_transform_title(llm, description)
+    # --- SCHRITT 1.5: TOKEN-SICHERE SPELLING-KORREKTUR FÜR FINALE CLIPS (Phase 4) ---
+    effective_spelling_mode = (
+        args.spelling_mode
+        or config.get("spelling_mode")
+        or ("sermon" if config.get("fix_spelling") else "clips")
+    )
+    spelling_llm = _step_llm(llm, "spelling") if llm else None
+    if (
+        effective_spelling_mode in ("clips", "sermon")
+        and transcription_json
+        and transcription_json.exists()
+        and prepared_clips
+        and spelling_llm
+        and getattr(spelling_llm, "is_cloud_llm", False)
+    ):
+        clip_windows = [(c["start"], c["end"]) for c in prepared_clips]
+        corrected_json_path = out_md_path.parent / "transcription_corrected.json"
+        print(
+            f"✍️  Prüfe Wort-Tokens auf ASR-Fehler ({effective_spelling_mode}, "
+            f"{len(clip_windows)} Clip-Fenster)..."
+        )
+        words, saved_corrected = processor.correct_clip_windows_in_json(
+            transcription_json,
+            clip_windows,
+            spelling_llm,
+            corrected_json_path,
+            summary=summary_text,
+        )
+        if saved_corrected:
+            print(f"✅ Korrigierte Wort-JSON für Karaoke gespeichert: {saved_corrected.name}")
+
+    # Vollständige Clip-Transkripte extrahieren (Basis für Titel & Captions)
+    uncached_clips = []
+    for clip in prepared_clips:
+        clip["transcript"] = extract_clip_transcript(subs, words, clip["start"], clip["end"])
+        if clip["cached"] is None:
+            uncached_clips.append(clip)
+
+    # --- SCHRITT 2: SINGLE BATCH-CALL FÜR TITEL + CAPTIONS (Cloud: Gemini & DeepSeek/OpenRouter) ---
+    batch_content: dict[int, dict] = {}
+    if llm and uncached_clips and getattr(llm, "is_cloud_llm", False) and args.llm_titles:
+        print(
+            f"🚀 Sende Single-Batch-Request für Titel & Captions ({len(uncached_clips)} Clips) "
+            f"an {llm.provider}..."
+        )
+        batch_content = llm_generate_batch_reel_content(
+            llm,
+            uncached_clips,
+            summary_text,
+            next_sunday,
+            title_min=title_min,
+            title_max=title_max,
+        )
+
+    # --- SCHRITT 3: AUSGABE & FALLBACK (Ollama / lokale Modelle) ---
+    for clip in prepared_clips:
+        i = clip["id"]
+        start_s = clip["start"]
+        end_s = clip["end"]
+        cp_key = clip["cp_key"]
+        description = clip["description"]
+        clip_transcript = clip["transcript"] or description
+
+        if clip["cached"] is not None:
+            cached_clip = clip["cached"]
+            c_title = str(cached_clip.get("title", "Clip Highlight"))
+            posts = {
+                "monday": cached_clip.get("monday", {"headline": c_title, "body": ""}),
+                "friday": cached_clip.get("friday", {"headline": c_title, "body": ""}),
+            }
+            lines.append(
+                f"- [{seconds_to_hms_ms(start_s)} -> {seconds_to_hms_ms(end_s)}] {c_title}"
+            )
+            spans.append(cached_clip)
+            md_block = (
+                f"### Reel {i}: {c_title}\n"
+                f"**Clip:** {seconds_to_hms_ms(start_s)} - {seconds_to_hms_ms(end_s)}\n\n"
+                f"#### 🗓️ MONDAY\n"
+                f"**Headline:** {posts['monday']['headline']}\n\n"
+                f"{posts['monday']['body']}\n\n"
+                f"#### ⛪ FRIDAY\n"
+                f"**Headline:** {posts['friday']['headline']}\n\n"
+                f"{posts['friday']['body']}\n\n"
+                f"---\n"
+            )
+            captions_output.append(md_block)
+            print(f"   ♻️  Clip {i} aus Checkpoint übernommen: {c_title}")
+            continue
+
+        if i in batch_content:
+            bc = batch_content[i]
+            title = bc["title"]
+            posts = {"monday": bc["monday"], "friday": bc["friday"]}
         else:
-            title = " ".join(description.split()[:5]) + "."
-
-        # C. SOCIAL MEDIA POSTS
-        posts = {
-            "monday": {"headline": title, "body": ""},
-            "friday": {"headline": title, "body": ""},
-        }
-        if llm:
-            print(f"   -> Generiere Social Media Posts für Clip {i}...")
-            ctx_for_posts = collect_context_timed(subs, start_s, end_s - start_s + 10)
-            posts = llm_generate_posts(llm, title, ctx_for_posts, next_sunday)
+            if title_llm and args.llm_titles:
+                title = llm_transform_title(title_llm, clip_transcript)
+            else:
+                title = " ".join(clip_transcript.split()[:title_max]) + "."
+            posts = {
+                "monday": {"headline": title, "body": ""},
+                "friday": {"headline": title, "body": ""},
+            }
+            if llm:
+                print(f"   -> Generiere Social Media Posts für Clip {i}...")
+                posts = llm_generate_posts(llm, title, clip_transcript, next_sunday)
 
         lines.append(f"- [{seconds_to_hms_ms(start_s)} -> {seconds_to_hms_ms(end_s)}] {title}")
         span_record = {
@@ -928,7 +1362,7 @@ def main():
             f"---\n"
         )
         captions_output.append(md_block)
-        print(f"   Clip {i} ({seconds_to_hms(start_s)}): {title}")
+        print(f"   Clip {i} ({seconds_to_hms(start_s)} -> {seconds_to_hms(end_s)}, {end_s - start_s:.1f}s): {title}")
 
     # Output
     out_md_path.write_text("\n".join(lines), encoding="utf-8")

@@ -26,7 +26,8 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.config import load_yaml_defaults
+from core.config import load_dotenv_into_environ, load_yaml_defaults
+from core.llm_client import UnifiedLLM
 from core.model_catalog import (
     CatalogError,
     SUPPORTED_PROVIDERS,
@@ -213,8 +214,40 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--select", metavar="MODEL_ID", default=None, help="Select an exact model ID.")
     parser.add_argument("--save", action="store_true", help="Save the selected provider/model as config defaults.")
-    parser.add_argument("--config", default="config.yaml", help="Config file for --save.")
+    parser.add_argument("--check", action="store_true", help="Validate active provider, model, step overrides, and API key wiring (offline).")
+    parser.add_argument("--config", default="config.yaml", help="Config file for --save / --check.")
     args = parser.parse_args(argv)
+    load_dotenv_into_environ()
+
+    if args.check:
+        import yaml
+
+        cfg_path = pathlib.Path(args.config)
+        raw_cfg = (
+            yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            if cfg_path.exists()
+            else {}
+        )
+        preflight = UnifiedLLM(raw_cfg).preflight_check()
+        if args.json:
+            print(json.dumps(preflight, indent=2, ensure_ascii=False))
+        else:
+            print(f"Provider: {preflight['provider']} (cloud={preflight['is_cloud']})")
+            print(f"Model:    {preflight['model']}")
+            print(f"Endpoint: {preflight['base_url']}")
+            print(f"API Key:  configured={preflight['api_key_configured']} (source={preflight['api_key_source']})")
+            print(f"Fallback: {preflight['fallback_provider']}")
+            if preflight["steps"]:
+                print("Step Overrides:")
+                for step_name, info in preflight["steps"].items():
+                    print(
+                        f"  - {step_name}: {info['provider']} / {info['model']} "
+                        f"(key={info['api_key_source']})"
+                    )
+            if preflight["errors"]:
+                for err in preflight["errors"]:
+                    print(f"ERROR: {err}", file=sys.stderr)
+        return 0 if preflight["ready"] else 1
 
     if args.save and not args.select:
         print("--save requires --select MODEL_ID", file=sys.stderr)

@@ -94,24 +94,7 @@ class SermonSummarizer:
 
     def __init__(self, settings):
         self.settings = settings
-        self.provider = settings.llm_provider.lower()
-
-        config = {
-            "llm_provider": self.provider,
-            "llm_model": settings.llm_model,
-            "gemini_model": settings.gemini_model,
-            "openrouter_model": settings.openrouter_model,
-            "openai_model": settings.openai_model,
-            "ollama_model": settings.ollama_model,
-            "llama_server_model": settings.llama_server_model,
-            "gemini_api_key": settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else "",
-            "openai_api_key": settings.openai_api_key,
-            "openai_base_url": settings.openai_base_url,
-            "openrouter_api_key": settings.openrouter_api_key.get_secret_value() if settings.openrouter_api_key else "",
-            "openrouter_base_url": settings.openrouter_base_url,
-            "openrouter_json_mode": settings.openrouter_json_mode,
-        }
-        self.llm = UnifiedLLM(config)
+        self.llm = UnifiedLLM.from_settings(settings, step="summarizer")
         self.provider = self.llm.provider
         self.is_gemini = self.llm.is_gemini
         self.is_openai = self.llm.is_openai
@@ -245,7 +228,7 @@ class SermonSummarizer:
         if self.llm.is_cloud_llm:
             prompt_chunk = GEMINI_PROMPT_CHUNK
             prompt_merge = GEMINI_PROMPT_MERGE
-            c_size = 40000
+            c_size = int(getattr(self.settings, "cloud_chunk_chars", 250000))
         else:
             prompt_chunk = OLLAMA_PROMPT_CHUNK
             prompt_merge = OLLAMA_PROMPT_MERGE
