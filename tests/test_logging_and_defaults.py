@@ -51,3 +51,46 @@ def test_settings_and_batch_argparse_defaults_are_aligned(tmp_path, monkeypatch)
     assert parsed.face_keys == defaults.face_keys
     assert parsed.face_sample_rate == defaults.face_sample_rate
     assert parsed.face_smooth_sec == defaults.face_smooth_sec
+
+
+def test_example_env_does_not_uncomment_tuning_overrides():
+    from core.config import load_dotenv_into_environ
+
+    parsed = load_dotenv_into_environ(Path("example.env"))
+    assert parsed == {}
+
+
+def test_main_cli_supports_negatable_blur_and_nvenc_and_out_root_alias(tmp_path, monkeypatch):
+    import main as main_cli
+    from core.config import settings
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"fake")
+    out_root = tmp_path / "custom_out"
+
+    monkeypatch.setattr(settings, "blur_bg", True)
+    monkeypatch.setattr(settings, "nvenc", True)
+
+    rc = main_cli.main(
+        [
+            "--video",
+            str(video),
+            "--out-root",
+            str(out_root),
+            "--no-blur-bg",
+            "--no-nvenc",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    assert settings.blur_bg is False
+    assert settings.nvenc is False
+
+
+def test_batch_configure_logging_writes_batch_log_in_target_dir(tmp_path):
+    batch_log_dir = tmp_path / "_batch_logs"
+    batch_reels.configure_logging(log_dir=batch_log_dir, verbose=False)
+    logger.info("batch log target test")
+    files = list(batch_log_dir.glob("batch_*.log"))
+    assert len(files) == 1
+    assert "batch log target test" in files[0].read_text(encoding="utf-8")

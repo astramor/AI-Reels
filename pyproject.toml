@@ -22,8 +22,17 @@ dependencies = [
     "openai>=3.49.0",
 ]
 
+[project.optional-dependencies]
+gui = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "jinja2>=3.1.0",
+    "python-multipart>=0.0.12",
+]
+
 [project.scripts]
 pythonreels = "main:main"
+pythonreels-ui = "ui.app:main"
 
 [build-system]
 requires = ["setuptools", "wheel"]
@@ -41,7 +50,7 @@ py-modules = [
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["core*", "domains*"]
+include = ["core*", "domains*", "ui*"]
 
 [tool.ruff]
 target-version = "py310"

@@ -44,12 +44,12 @@ from domains.video.media import probe_duration as _probe_duration
 from video_highlight_pipeline_smart import render_prepared_clips, run_smart_pipeline
 
 # --- Logging Configuration ---
-LOG_DIR = Path("logs")
+LOG_DIR = Path("output") / "_batch_logs"
 
 
-def configure_logging(log_dir: Path = LOG_DIR, *, verbose: bool = False) -> None:
-    """Konfiguriert Konsolen- und Datei-Logging erst beim CLI-Start (nicht beim Import)."""
-    log_file = (Path(log_dir) / "reels_{time}.log") if log_dir is not None else None
+def configure_logging(log_dir: Path = None, *, verbose: bool = False) -> None:
+    """Konfiguriert Konsolen- und optionales Datei-Logging erst beim CLI-Start (nicht beim Import)."""
+    log_file = (Path(log_dir) / "batch_{time}.log") if log_dir is not None else None
     setup_logging(verbose=verbose, log_file=log_file, intercept_stdlib=True)
 
 VIDEO_ONLY_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm"}
@@ -852,6 +852,9 @@ def main():
     raw_inp = Path(args.raw_dir).resolve()
     out_root = Path(args.out_root).resolve() if args.out_root else Path("output").resolve()
     out_root.mkdir(parents=True, exist_ok=True)
+    batch_log_dir = out_root / "_batch_logs"
+    batch_log_dir.mkdir(parents=True, exist_ok=True)
+    attach_file_log_sink(batch_log_dir / "batch_{time}.log", level="INFO")
 
     if args.manifest:
         # Preserve manifest pre-cut workflow; clear stale transcription folder on rebuild

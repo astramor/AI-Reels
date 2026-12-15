@@ -59,6 +59,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--out_dir",
+        "--out-root",
+        dest="out_dir",
         default=str(settings.out_root or settings.out_dir),
         help=f"Ausgabe-Root-Verzeichnis für Deliverables & Work-Ordner (Standard: {settings.out_root or settings.out_dir})."
     )
@@ -117,14 +119,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Optionaler Fallback-Provider bei Ausfall (z.B. ollama)."
     )
     parser.add_argument(
+        "--blur-bg",
         "--blur_bg",
-        action="store_true",
-        help="Hintergrund weichzeichnen (statt Smart-Tracking Crop)."
+        dest="blur_bg",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Hintergrund weichzeichnen aktivieren/deaktivieren (statt Smart-Tracking Crop)."
     )
     parser.add_argument(
         "--nvenc",
-        action="store_true",
-        help="NVIDIA Hardware-Encoding nutzen."
+        dest="nvenc",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="NVIDIA Hardware-Encoding aktivieren/deaktivieren."
     )
     
     # Qualitätsanforderungen / Flags
@@ -198,10 +205,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             settings.llama_server_model = args.llm_model
         settings.llm_model = args.llm_model
 
-    if args.blur_bg:
-        settings.blur_bg = True
-    
-    if args.nvenc:
+    if args.blur_bg is not None:
+        settings.blur_bg = args.blur_bg
+
+    if args.nvenc is True:
         available_codecs = detect_available_nvenc_codecs()
         if "h264_nvenc" in available_codecs:
             settings.nvenc = True
@@ -209,6 +216,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         else:
             settings.nvenc = False
             logger.warning("NVENC 'h264_nvenc' nicht verfügbar. Automatischer Fallback auf CPU (libx264).")
+    elif args.nvenc is False:
+        settings.nvenc = False
+        logger.info("NVIDIA NVENC per CLI deaktiviert (CPU libx264).")
 
     out_dir = Path(args.out_dir)
     explicit_spans_json = Path(args.spans_json) if args.spans_json else None

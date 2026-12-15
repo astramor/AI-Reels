@@ -1,0 +1,944 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PythonReels Local Studio</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --bg-panel: #161b22;
+      --bg-elev: #1f2630;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --radius: 10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    header.topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 20px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand .sub {
+      color: var(--muted);
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+    }
+    .pill .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .pill.ok .dot { background: var(--ok); }
+    .pill.warn .dot { background: var(--warn); }
+    .pill.err .dot { background: var(--err); }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      min-height: calc(100vh - 53px);
+    }
+
+    aside.sidebar {
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      overflow-y: auto;
+    }
+
+    main.workspace {
+      padding: 18px 22px 48px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+    }
+    .panel h2 {
+      margin: 0 0 10px;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .list-item {
+      text-align: left;
+      width: 100%;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .list-item:hover { border-color: var(--accent); }
+    .list-item.active {
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.16);
+    }
+    .list-item .meta {
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+      font-family: var(--mono);
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .form-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 8px;
+    }
+    label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+    input[type="text"], input[type="number"], select, textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-family: inherit;
+      font-size: 13px;
+    }
+    textarea {
+      resize: vertical;
+      min-height: 68px;
+    }
+    .checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      margin: 8px 0 12px;
+    }
+    .checks label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    button.btn {
+      background: var(--bg-elev);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.btn:hover:not(:disabled) { border-color: var(--accent); }
+    button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button.btn.danger {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: var(--err);
+      color: #fecaca;
+    }
+    button.btn.small {
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+
+    .job-bar {
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .job-bar.visible { display: flex; }
+    .job-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .progress-track {
+      height: 9px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+    .log-box {
+      background: #090d12;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      max-height: 190px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      color: #c9d1d9;
+    }
+
+    .ws-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .ws-title h2 {
+      margin: 0;
+      font-size: 18px;
+      color: var(--text);
+      text-transform: none;
+      letter-spacing: 0;
+    }
+    .ws-title .path {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .reel-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(520px, 1fr));
+      gap: 16px;
+    }
+    .reel-card {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: grid;
+      grid-template-columns: 205px 1fr;
+      gap: 14px;
+    }
+    .video-wrap {
+      position: relative;
+      width: 205px;
+      aspect-ratio: 9 / 16;
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .video-wrap video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .video-placeholder {
+      color: var(--muted);
+      font-size: 12px;
+      text-align: center;
+      padding: 12px;
+    }
+    .safe-zone {
+      display: none;
+      pointer-events: none;
+      position: absolute;
+      inset: 0;
+    }
+    body.show-safe-zones .safe-zone { display: block; }
+    .safe-zone .top-mask {
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 14%;
+      background: rgba(239, 68, 68, 0.22);
+      border-bottom: 1px dashed rgba(239, 68, 68, 0.8);
+    }
+    .safe-zone .bottom-mask {
+      position: absolute;
+      bottom: 0; left: 0; right: 0;
+      height: 22%;
+      background: rgba(239, 68, 68, 0.22);
+      border-top: 1px dashed rgba(239, 68, 68, 0.8);
+    }
+    .safe-zone .right-mask {
+      position: absolute;
+      top: 14%; bottom: 22%; right: 0;
+      width: 16%;
+      background: rgba(245, 158, 11, 0.2);
+      border-left: 1px dashed rgba(245, 158, 11, 0.8);
+    }
+
+    .reel-fields {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      min-width: 0;
+    }
+    .reel-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .time-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .copy-block {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .copy-block-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 18px;
+      right: 18px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+      z-index: 50;
+      max-width: 420px;
+    }
+    .toast.show { opacity: 1; }
+    .toast.err { border-color: var(--err); color: #fecaca; }
+    .toast.ok { border-color: var(--ok); }
+
+    .empty-state {
+      color: var(--muted);
+      padding: 28px;
+      text-align: center;
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+    }
+
+    @media (max-width: 980px) {
+      .layout { grid-template-columns: 1fr; }
+      .reel-grid { grid-template-columns: 1fr; }
+      .reel-card { grid-template-columns: 1fr; }
+      .video-wrap { width: 220px; margin: 0 auto; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>PythonReels Local Studio</h1>
+      <span class="sub">127.0.0.1 · offline</span>
+    </div>
+    <div id="preflight-pill" class="pill" title="LLM Preflight Status">
+      <span class="dot"></span>
+      <span id="preflight-text">Prüfe Konfiguration…</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <section class="panel">
+        <h2>
+          <span>Quellvideos</span>
+          <button class="btn small" type="button" id="btn-refresh">Aktualisieren</button>
+        </h2>
+        <div id="video-list" class="list"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Pipeline starten</h2>
+        <div class="form-row">
+          <label for="run-video">Gewähltes Video</label>
+          <input id="run-video" type="text" placeholder="Video aus Liste wählen…" readonly />
+        </div>
+        <div class="form-grid">
+          <div class="form-row">
+            <label for="run-mode">Modus</label>
+            <select id="run-mode">
+              <option value="full">Komplett (Transkript → Render)</option>
+              <option value="transcribe">Nur Transkription</option>
+              <option value="editorial">Nur Highlights &amp; Spans</option>
+              <option value="render">Nur Rendern</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="run-tag">Run-Tag (optional)</label>
+            <input id="run-tag" type="text" placeholder="z.B. v2" />
+          </div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="opt-blur" checked /> Blur-Hintergrund</label>
+          <label><input type="checkbox" id="opt-sermon" /> Auto-Sermon</label>
+          <label><input type="checkbox" id="opt-force" /> Force Rebuild</label>
+        </div>
+        <div class="btn-row">
+          <button class="btn primary" type="button" id="btn-start-run">Start Run</button>
+          <button class="btn danger" type="button" id="btn-cancel-run" disabled>Cancel</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Workspaces</h2>
+        <div id="workspace-list" class="list"></div>
+      </section>
+    </aside>
+
+    <main class="workspace">
+      <section id="job-monitor" class="panel job-bar">
+        <div class="job-head">
+          <div>
+            <strong id="job-title">Aktiver Job</strong>
+            <span id="job-stage" class="badge">init</span>
+            <span id="job-pct" class="badge">0%</span>
+          </div>
+          <div class="btn-row">
+            <button class="btn small" type="button" id="btn-toggle-logs">Logs ein/aus</button>
+            <button class="btn small danger" type="button" id="btn-cancel-job">Abbrechen</button>
+          </div>
+        </div>
+        <div class="progress-track">
+          <div id="job-progress-fill" class="progress-fill"></div>
+        </div>
+        <div id="job-logs" class="log-box"></div>
+      </section>
+
+      <section id="workspace-view" class="panel" style="display:none;">
+        <div class="ws-header">
+          <div class="ws-title">
+            <h2 id="ws-name">Workspace</h2>
+            <div id="ws-path" class="path"></div>
+          </div>
+          <div class="btn-row">
+            <button class="btn primary" type="button" id="btn-save-spans">Änderungen speichern</button>
+            <button class="btn" type="button" id="btn-rerender-all">Alle neu rendern</button>
+            <button class="btn" type="button" id="btn-safe-zones">9:16 Safe-Zones</button>
+            <button class="btn" type="button" id="btn-copy-all">Alle Captions kopieren</button>
+            <button class="btn" type="button" id="btn-open-folder">Deliverables öffnen</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="reel-grid" class="reel-grid">
+        <div class="empty-state">
+          Wähle links einen Workspace zum Prüfen &amp; Bearbeiten oder starte einen neuen Pipeline-Lauf.
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      selectedVideo: null,
+      selectedRun: null,
+      workspaceData: null,
+      activeJobId: null,
+      eventSource: null,
+      cacheBust: Date.now(),
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg, kind = "") {
+      const el = $("toast");
+      el.textContent = msg;
+      el.className = "toast show" + (kind ? " " + kind : "");
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => { el.className = "toast"; }, 3600);
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, opts);
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok) {
+        const detail = (data && data.detail) ? data.detail : `HTTP ${res.status}`;
+        throw new Error(detail);
+      }
+      return data;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function loadPreflight() {
+      try {
+        const res = await api("/api/preflight");
+        const pf = res.preflight || {};
+        const cfg = res.config || {};
+        const pill = $("preflight-pill");
+        const txt = $("preflight-text");
+        if (typeof cfg.blur_bg === "boolean") $("opt-blur").checked = cfg.blur_bg;
+        if (pf.ok) {
+          pill.className = "pill ok";
+          txt.textContent = `${pf.provider} · ${pf.model || "default"} (${pf.api_key_source || "local"})`;
+        } else {
+          pill.className = "pill err";
+          txt.textContent = `${pf.provider || "LLM"} nicht bereit: ${(pf.errors || []).join("; ")}`;
+        }
+      } catch (err) {
+        $("preflight-pill").className = "pill err";
+        $("preflight-text").textContent = "Preflight-Fehler: " + err.message;
+      }
+    }
+
+    async function loadVideos() {
+      const data = await api("/api/videos");
+      const box = $("video-list");
+      box.innerHTML = "";
+      if (!data.videos.length) {
+        box.innerHTML = `<div class="meta" style="color:var(--muted);padding:6px;">Keine Videos im Input-Ordner.</div>`;
+        return;
+      }
+      for (const v of data.videos) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "list-item" + (state.selectedVideo === v.name ? " active" : "");
+        btn.innerHTML = `<span>${escapeHtml(v.name)}</span><span class="meta">${v.size_mb} MB</span>`;
+        btn.onclick = () => {
+          state.selectedVideo = v.name;
+          $("run-video").value = v.name;
+          loadVideos();
+        };
+        box.appendChild(btn);
+      }
+    }
+
+    async function loadWorkspaces() {
+      const data = await api("/api/workspaces");
+      const box = $("workspace-list");
+      box.innerHTML = "";
+      if (!data.workspaces.length) {
+        box.innerHTML = `<div class="meta" style="color:var(--muted);padding:6px;">Noch keine Workspaces.</div>`;
+        return;
+      }
+      for (const ws of data.workspaces) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "list-item" + (state.selectedRun === ws.run_name ? " active" : "");
+        btn.innerHTML = `<span>${escapeHtml(ws.run_name)}</span><span class="meta">${ws.deliverables_count} MP4</span>`;
+        btn.onclick = () => openWorkspace(ws.run_name);
+        box.appendChild(btn);
+      }
+    }
+
+    async function openWorkspace(runName) {
+      state.selectedRun = runName;
+      state.cacheBust = Date.now();
+      const data = await api(`/api/workspaces/${encodeURIComponent(runName)}`);
+      state.workspaceData = data;
+      $("workspace-view").style.display = "block";
+      $("ws-name").textContent = data.run_name;
+      $("ws-path").textContent = data.deliverables_dir;
+      renderReelCards();
+      loadWorkspaces();
+    }
+
+    function renderReelCards() {
+      const grid = $("reel-grid");
+      const data = state.workspaceData;
+      if (!data || !data.spans || !data.spans.length) {
+        grid.innerHTML = `<div class="empty-state">Keine Spans in diesem Workspace vorhanden.</div>`;
+        return;
+      }
+
+      const byFile = new Map((data.deliverables || []).map((d) => [d.filename, d]));
+      grid.innerHTML = "";
+
+      data.spans.forEach((span, idx) => {
+        const deliv = byFile.get(span.filename);
+        const card = document.createElement("article");
+        card.className = "reel-card";
+        card.dataset.index = String(idx);
+
+        const videoHtml = deliv
+          ? `<video controls preload="metadata" src="${escapeHtml(deliv.url)}?t=${state.cacheBust}"></video>`
+          : `<div class="video-placeholder">Noch nicht gerendert<br/><code>${escapeHtml(span.filename || "")}</code></div>`;
+
+        const mon = span.monday || { headline: "", body: "" };
+        const fri = span.friday || { headline: "", body: "" };
+
+        card.innerHTML = `
+          <div class="video-wrap">
+            ${videoHtml}
+            <div class="safe-zone">
+              <div class="top-mask"></div>
+              <div class="bottom-mask"></div>
+              <div class="right-mask"></div>
+            </div>
+          </div>
+          <div class="reel-fields">
+            <div class="reel-top">
+              <span class="badge">${escapeHtml(span.reel_id || ("reel_" + String(idx + 1).padStart(2, "0")))} · ${escapeHtml(span.filename || "")}</span>
+              <button type="button" class="btn small" data-action="rerender-one">Neu rendern</button>
+            </div>
+            <div class="form-row">
+              <label>Titel</label>
+              <input type="text" data-field="title" value="${escapeHtml(span.title || "")}" />
+            </div>
+            <div class="time-row">
+              <div class="form-row">
+                <label>Start (HH:MM:SS.mmm)</label>
+                <input type="text" data-field="start" value="${escapeHtml(span.start || "")}" />
+              </div>
+              <div class="form-row">
+                <label>Ende (HH:MM:SS.mmm)</label>
+                <input type="text" data-field="end" value="${escapeHtml(span.end || "")}" />
+              </div>
+            </div>
+            <div class="copy-block">
+              <div class="copy-block-head">
+                <span>Montag (Social Copy)</span>
+                <button type="button" class="btn small" data-copy="monday">Kopieren</button>
+              </div>
+              <input type="text" data-field="monday.headline" placeholder="Headline" value="${escapeHtml(mon.headline || "")}" />
+              <textarea data-field="monday.body" placeholder="Caption &amp; Hashtags">${escapeHtml(mon.body || "")}</textarea>
+            </div>
+            <div class="copy-block">
+              <div class="copy-block-head">
+                <span>Freitag (Social Copy)</span>
+                <button type="button" class="btn small" data-copy="friday">Kopieren</button>
+              </div>
+              <input type="text" data-field="friday.headline" placeholder="Headline" value="${escapeHtml(fri.headline || "")}" />
+              <textarea data-field="friday.body" placeholder="Caption &amp; Hashtags">${escapeHtml(fri.body || "")}</textarea>
+            </div>
+          </div>
+        `;
+
+        card.querySelector('[data-action="rerender-one"]').onclick = async () => {
+          await saveEditedSpans(true);
+          await launchJob({
+            run_name: data.run_name,
+            mode: "render",
+            reel_ids: [span.reel_id],
+            force: true,
+          });
+        };
+
+        for (const day of ["monday", "friday"]) {
+          card.querySelector(`[data-copy="${day}"]`).onclick = () => {
+            const h = card.querySelector(`[data-field="${day}.headline"]`).value.trim();
+            const b = card.querySelector(`[data-field="${day}.body"]`).value.trim();
+            copyText([h, b].filter(Boolean).join("\n\n"));
+          };
+        }
+
+        grid.appendChild(card);
+      });
+    }
+
+    function collectSpansFromDom() {
+      const cards = document.querySelectorAll(".reel-card");
+      const base = state.workspaceData.spans || [];
+      return Array.from(cards).map((card, idx) => {
+        const orig = structuredClone(base[idx] || {});
+        orig.title = card.querySelector('[data-field="title"]').value.trim();
+        orig.start = card.querySelector('[data-field="start"]').value.trim();
+        orig.end = card.querySelector('[data-field="end"]').value.trim();
+        orig.monday = {
+          headline: card.querySelector('[data-field="monday.headline"]').value.trim(),
+          body: card.querySelector('[data-field="monday.body"]').value.trim(),
+        };
+        orig.friday = {
+          headline: card.querySelector('[data-field="friday.headline"]').value.trim(),
+          body: card.querySelector('[data-field="friday.body"]').value.trim(),
+        };
+        return orig;
+      });
+    }
+
+    async function saveEditedSpans(silent = false) {
+      if (!state.selectedRun || !state.workspaceData) return false;
+      const spans = collectSpansFromDom();
+      try {
+        await api(`/api/workspaces/${encodeURIComponent(state.selectedRun)}/spans`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ spans }),
+        });
+        await openWorkspace(state.selectedRun);
+        if (!silent) showToast("Spans & deliverables/reels_content.md gespeichert.", "ok");
+        return true;
+      } catch (err) {
+        showToast("Speichern fehlgeschlagen: " + err.message, "err");
+        return false;
+      }
+    }
+
+    function copyText(text) {
+      if (!text) {
+        showToast("Kein Text vorhanden.", "err");
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          () => showToast("In Zwischenablage kopiert.", "ok"),
+          () => showToast("Kopieren fehlgeschlagen.", "err")
+        );
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        showToast("In Zwischenablage kopiert.", "ok");
+      }
+    }
+
+    function appendLog(line) {
+      const box = $("job-logs");
+      box.textContent += (box.textContent ? "\n" : "") + line;
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function setJobControls(running) {
+      $("btn-cancel-run").disabled = !running;
+      $("btn-cancel-job").disabled = !running;
+    }
+
+    async function launchJob(payload) {
+      if (state.eventSource) {
+        state.eventSource.close();
+        state.eventSource = null;
+      }
+      try {
+        const job = await api("/api/jobs/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        state.activeJobId = job.job_id;
+        $("job-monitor").classList.add("visible");
+        $("job-title").textContent = `Job ${job.job_id} (${job.mode} · ${job.video_name})`;
+        $("job-stage").textContent = job.stage || "init";
+        $("job-pct").textContent = "0%";
+        $("job-progress-fill").style.width = "0%";
+        $("job-logs").textContent = "";
+        setJobControls(true);
+
+        const es = new EventSource(`/api/jobs/${encodeURIComponent(job.job_id)}/events`);
+        state.eventSource = es;
+        es.onmessage = async (ev) => {
+          let evt = null;
+          try { evt = JSON.parse(ev.data); } catch (_) { return; }
+          if (evt.stage === "heartbeat") return;
+          if (evt.stage) $("job-stage").textContent = evt.stage;
+          if (typeof evt.pct === "number") {
+            const pct = Math.max(0, Math.min(100, Math.round(evt.pct)));
+            $("job-pct").textContent = pct + "%";
+            $("job-progress-fill").style.width = pct + "%";
+          }
+          const prefix = [evt.stage, evt.reel_id, evt.status].filter(Boolean).join("/");
+          if (evt.message) appendLog(`[${prefix}] ${evt.message}`);
+
+          if (evt.stage === "pipeline" && ["done", "cancelled", "error"].includes(evt.status)) {
+            es.close();
+            state.eventSource = null;
+            setJobControls(false);
+            await loadWorkspaces();
+            const targetRun = (evt.data && evt.data.run_name) || state.selectedRun;
+            if (targetRun && evt.status === "done") {
+              await openWorkspace(targetRun);
+              showToast("Job abgeschlossen.", "ok");
+            } else if (evt.status === "cancelled") {
+              showToast("Job abgebrochen.", "");
+            } else {
+              showToast("Job fehlgeschlagen: " + (evt.message || ""), "err");
+            }
+          }
+        };
+        es.onerror = () => {
+          es.close();
+          state.eventSource = null;
+          setJobControls(false);
+        };
+      } catch (err) {
+        showToast("Job-Start fehlgeschlagen: " + err.message, "err");
+      }
+    }
+
+    async function cancelActiveJob() {
+      if (!state.activeJobId) return;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(state.activeJobId)}/cancel`, { method: "POST" });
+        showToast("Abbruch angefordert…");
+      } catch (err) {
+        showToast("Abbruch fehlgeschlagen: " + err.message, "err");
+      }
+    }
+
+    $("btn-refresh").onclick = () => { loadPreflight(); loadVideos(); loadWorkspaces(); };
+    $("btn-start-run").onclick = () => {
+      if (!state.selectedVideo) {
+        showToast("Bitte zuerst ein Quellvideo links wählen.", "err");
+        return;
+      }
+      launchJob({
+        video_name: state.selectedVideo,
+        mode: $("run-mode").value,
+        run_tag: $("run-tag").value.trim() || null,
+        blur_bg: $("opt-blur").checked,
+        auto_sermon: $("opt-sermon").checked,
+        force: $("opt-force").checked,
+      });
+    };
+    $("btn-cancel-run").onclick = cancelActiveJob;
+    $("btn-cancel-job").onclick = cancelActiveJob;
+    $("btn-toggle-logs").onclick = () => {
+      const box = $("job-logs");
+      box.style.display = box.style.display === "none" ? "block" : "none";
+    };
+    $("btn-save-spans").onclick = () => saveEditedSpans(false);
+    $("btn-rerender-all").onclick = async () => {
+      if (!state.selectedRun) return;
+      const ok = await saveEditedSpans(true);
+      if (!ok) return;
+      await launchJob({ run_name: state.selectedRun, mode: "render", force: true });
+    };
+    $("btn-safe-zones").onclick = () => {
+      document.body.classList.toggle("show-safe-zones");
+    };
+    $("btn-copy-all").onclick = () => {
+      copyText((state.workspaceData && state.workspaceData.captions_md) || "");
+    };
+    $("btn-open-folder").onclick = async () => {
+      if (!state.selectedRun) return;
+      try {
+        await api(`/api/workspaces/${encodeURIComponent(state.selectedRun)}/open-folder`, { method: "POST" });
+      } catch (err) {
+        showToast("Ordner öffnen fehlgeschlagen: " + err.message, "err");
+      }
+    };
+
+    (async function init() {
+      await Promise.all([loadPreflight(), loadVideos(), loadWorkspaces()]);
+    })();
+  </script>
+</body>
+</html>
