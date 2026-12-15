@@ -1,32 +1,32 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os
-import re
-import json
-import shutil
-import tempfile
-import time
-import random
 import math
+import re
+import shutil
+import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
 from loguru import logger
 
-from domains.video.renderer import (
-    FFmpegRenderer, 
-    RenderJob, 
-    run_batch_render
-)
-from domains.vision.tracker import FaceTracker
-from domains.transcription.processor import SubtitleProcessor
-from domains.highlights.parser import HighlightParser, Highlight
-from domains.highlights.pipeline import generate_reel_spans
-from domains.video.hardware import detect_available_nvenc_codecs
+from core.artifacts import RunWorkspace, build_reel_filename, save_json
+from core.commands import run_command
 from core.config import settings
-from core.commands import resolve_venv_binary, run_command
-from core.artifacts import ArtifactManager, save_json
 from core.span_contract import ClipSpan, SpanValidationError, clamp_end_to_max, validate_span
+from domains.highlights.parser import Highlight, HighlightParser
+from domains.highlights.pipeline import generate_reel_spans
+from domains.transcription.processor import SubtitleProcessor
+from domains.transcription.whisperx_runner import build_whisperx_cmd, build_whisperx_env
+from domains.video.hardware import detect_available_nvenc_codecs
+from domains.video.media import (
+    ffprobe_json,
+    get_random_music,
+    probe_duration as _probe_duration,
+    probe_wh as _probe_wh,
+)
+from domains.video.renderer import FFmpegRenderer, RenderJob, run_batch_render
+from domains.vision.tracker import FaceTracker
 
 # ==============================================================================
 # 1. HELPERS
@@ -34,6 +34,15 @@ from core.span_contract import ClipSpan, SpanValidationError, clamp_end_to_max, 
 
 def ensure_outdir(path: Path):
     path.mkdir(parents=True, exist_ok=True)
+
+
+def probe_wh(path: Path) -> Tuple[int, int]:
+    return _probe_wh(path, probe_fn=ffprobe_json)
+
+
+def probe_duration(path: Path) -> float:
+    return _probe_duration(path, probe_fn=ffprobe_json)
+
 
 def titleize_label(raw: str, max_chars_line: int = 30, max_lines: int = 3) -> str:
     txt = re.sub(r"\s+", " ", raw.strip())
@@ -51,55 +60,7 @@ def titleize_label(raw: str, max_chars_line: int = 30, max_lines: int = 3) -> st
                 break
     if line and len(lines) < max_lines:
         lines.append(line)
-    return "\n".join([l.strip() for l in lines])
-
-def ffprobe_json(path: Path):
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-show_streams",
-        "-show_format",
-        "-print_format", "json",
-        str(path),
-    ]
-    result = run_command(cmd)
-    return json.loads(result.stdout)
-
-def probe_wh(path: Path) -> Tuple[int, int]:
-    info = ffprobe_json(path)
-    for st in info.get("streams", []):
-        if st.get("codec_type") == "video":
-            return int(st["width"]), int(st["height"])
-    raise RuntimeError("Konnte Video-Breite/Höhe nicht ermitteln")
-
-
-def probe_duration(path: Path) -> float:
-    """Return the source media duration in seconds via ffprobe."""
-    info = ffprobe_json(path)
-    duration = info.get("format", {}).get("duration")
-    if duration is None:
-        for st in info.get("streams", []):
-            if st.get("codec_type") == "video" and st.get("duration") is not None:
-                duration = st["duration"]
-                break
-    if duration is None:
-        raise RuntimeError("Konnte Video-Dauer nicht ermitteln")
-    duration = float(duration)
-    if not math.isfinite(duration) or duration <= 0:
-        raise RuntimeError(f"Ungültige Video-Dauer: {duration!r}")
-    return duration
-
-def get_random_music(music_dir: Path) -> Optional[Path]:
-    if not music_dir or not music_dir.exists():
-        return None
-    songs = (
-        list(music_dir.glob("*.mp3"))
-        + list(music_dir.glob("*.wav"))
-        + list(music_dir.glob("*.m4a"))
-    )
-    if not songs:
-        return None
-    return random.choice(songs)
+    return "\n".join([item_line.strip() for item_line in lines])
 
 # ==============================================================================
 # 2. CORE CLIP PROCESSING
@@ -194,10 +155,19 @@ def prepare_render_job(
     subtitles_path: Optional[Path],
     prefix: Optional[str] = None,
     skip_existing: bool = False,
+    staging_dir: Optional[Path] = None,
+    settings_obj: Optional[Any] = None,
+    cancel_token: Optional[Any] = None,
+    on_progress: Optional[Callable[[float], None]] = None,
+    on_log: Optional[Callable[[str], None]] = None,
 ) -> RenderJob:
     """
     Bereitet einen einzelnen Render-Job vor: Timing, Tracking, Karaoke.
     """
+    active_settings = settings_obj if settings_obj is not None else settings
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled(f"prepare clip {idx}")
+
     # 1. Timing: finalized spans are authoritative; no preroll/postroll,
     # no start snap, no end recomputation, and no max_window truncation.
     if not h.finalized:
@@ -209,15 +179,20 @@ def prepare_render_job(
     dur = h.end - h.start
     if dur <= 0:
         raise ValueError(f"Clip '{h.label}' hat keine positive Dauer")
-    if dur > settings.max_window + 1e-6:
+    if dur > active_settings.max_window + 1e-6:
         raise ValueError(
-            f"Clip '{h.label}' Dauer {dur:.3f}s überschreitet max_window {settings.max_window:.3f}s"
+            f"Clip '{h.label}' Dauer {dur:.3f}s überschreitet max_window {active_settings.max_window:.3f}s"
         )
 
     # 2. Dateinamen & Titel (24 Zeichen/Zeile hält linke/rechte 9:16-Safe-Zones frei)
-    title_text = titleize_label(h.label, 24, 3) if settings.overlay_title else None
-    safe_title = re.sub(r"[^a-zA-Z0-9äöüÄÖÜß]+", "_", h.label).strip("_")[:60]
-    out_file = out_dir / f"{prefix or settings.prefix}{idx:02d}_{safe_title}.mp4"
+    title_text = titleize_label(h.label, 24, 3) if active_settings.overlay_title else None
+    if h.filename:
+        out_file = out_dir / h.filename
+    elif prefix:
+        safe_title = re.sub(r"[^a-zA-Z0-9äöüÄÖÜß]+", "_", h.label).strip("_")[:60]
+        out_file = out_dir / f"{prefix}{idx:02d}_{safe_title}.mp4"
+    else:
+        out_file = out_dir / build_reel_filename(idx, h.label)
 
     # Crash-Resume: bereits vollständig gerenderte Clips ohne Tracking/Karaoke überspringen
     if skip_existing and out_file.exists() and out_file.stat().st_size > 0:
@@ -227,18 +202,23 @@ def prepare_render_job(
             start_ts=start_abs,
             duration=dur,
             out_file=out_file,
-            job_id=str(idx),
+            job_id=h.reel_id or str(idx),
             kwargs={},
             skip_existing=True,
+            staging_dir=staging_dir,
+            cancel_token=cancel_token,
+            on_progress=on_progress,
+            on_log=on_log,
+            settings_obj=active_settings,
         )
 
     # 3. Karaoke-Generierung (oder clip-relatives SRT-Rebasing als Fallback)
     ass_file = None
     effective_subtitles = subtitles_path
     if json_path and json_path.exists():
-        ass_file = temp_dir_path / f"temp_subs_{idx}.ass"
+        ass_file = temp_dir_path / f"reel_{idx:02d}.ass"
         logger.info(f"Generiere Karaoke für Clip {idx} ({start_abs:.2f}s - {start_abs + dur:.2f}s)...")
-        m_v = 480 if settings.blur_bg else 440
+        m_v = 480 if active_settings.blur_bg else 440
         sub_processor.generate_karaoke_ass(json_path, start_abs, dur, ass_file, margin_v=m_v)
         if not ass_file.exists():
             ass_file = None
@@ -248,81 +228,78 @@ def prepare_render_job(
             subtitles_path,
             start_abs=start_abs,
             duration=dur,
-            out_srt=temp_dir_path / f"temp_subs_{idx}.srt",
+            out_srt=temp_dir_path / f"reel_{idx:02d}.srt",
         )
         effective_subtitles = clipped_srt
 
     # 4. Bildausschnitt & Tracking (nur wenn kein Blur-BG)
     cover_override = None
-    if not settings.blur_bg:
+    if not active_settings.blur_bg:
         start_center = None
-        if settings.face_detect_on_start:
+        if active_settings.face_detect_on_start:
             start_center = tracker.robust_start_center(
                 video_path,
                 start_abs,
-                settings.face_first_range,
-                settings.face_first_steps,
-                settings.face_first_grid,
-                settings.face_first_sample_rate,
-                settings.face_min_conf,
-                settings.face_use_pose_fallback,
+                active_settings.face_first_range,
+                active_settings.face_first_steps,
+                active_settings.face_first_grid,
+                active_settings.face_first_sample_rate,
+                active_settings.face_min_conf,
+                active_settings.face_use_pose_fallback,
                 None,
             )
-            if (start_center is None) and (settings.fallback_third != "none"):
+            if (start_center is None) and (active_settings.fallback_third != "none"):
                 thirds = {
                     "left": (0.33 * src_w, 0.45 * src_h),
                     "center": (0.50 * src_w, 0.45 * src_h),
                     "right": (0.67 * src_w, 0.45 * src_h),
                 }
-                start_center = thirds.get(settings.fallback_third, (src_w / 2, src_h / 2))
+                start_center = thirds.get(active_settings.fallback_third, (src_w / 2, src_h / 2))
 
         track = []
-        if (settings.face_track or settings.face_center) and src_w:
+        if (active_settings.face_track or active_settings.face_center) and src_w:
             track = tracker.compute_face_centers(
                 video_path,
                 start_abs,
                 start_abs + dur,
-                sample_fps=settings.face_sample_rate,
-                min_conf=settings.face_min_conf,
+                sample_fps=active_settings.face_sample_rate,
+                min_conf=active_settings.face_min_conf,
+                cancel_token=cancel_token,
             )
-            if (not track) and settings.face_use_pose_fallback:
+            if (not track) and active_settings.face_use_pose_fallback:
                 track = tracker.compute_pose_head_centers(
                     video_path,
                     start_abs,
                     start_abs + dur,
                     sample_fps=12.0,
+                    cancel_token=cancel_token,
                 )
 
-            if settings.face_track and track and len([p for p in track if p[0] > 0]) < 4:
+            if active_settings.face_track and track and len([p for p in track if p[0] > 0]) < 4:
                 track = []
 
-        if track and settings.face_track:
-            # 2. Shot-aware Glättung mit FPS-normierter face_smooth_sec-Anbindung
+        if track and active_settings.face_track:
             track = tracker.smooth_track(
                 track,
                 window_length=51,
                 polyorder=2,
                 deadzone_px=80.0,
-                smooth_sec=settings.face_smooth_sec,
+                smooth_sec=active_settings.face_smooth_sec,
             )
-
-            # 2.5 Shot-erhaltende Interpolation (bewahrt 10ms-Kameraschnitt-Stufen)
             track = tracker.interpolate_track_to_fps(track, target_fps=5.0)
-
-            # 2.6 Shot-erhaltende Keyframe-Reduktion für kompakte FFmpeg-Filtergraphen
-            if settings.face_keys > 0:
-                track = tracker.reduce_keyframes(track, max_keys=settings.face_keys)
+            if active_settings.face_keys > 0:
+                track = tracker.reduce_keyframes(track, max_keys=active_settings.face_keys)
 
         # Filter-Generierung
         if start_center:
-            if settings.face_track and track:
+            if active_settings.face_track and track:
                 keys = [(0.0, start_center[0], start_center[1])] + [(t, x, y) for (t, x, y) in track if t > 0.0]
                 cover_override = renderer.cover_scale_crop_filter_with_track(src_w, src_h, target_w, target_h, keys)
             else:
                 cover_override = renderer.cover_scale_crop_filter_with_center(src_w, src_h, target_w, target_h, start_center[0], start_center[1])
-        elif track and settings.face_track:
+        elif track and active_settings.face_track:
             cover_override = renderer.cover_scale_crop_filter_with_track(src_w, src_h, target_w, target_h, track)
-        elif settings.face_center and track:
+        elif active_settings.face_center and track:
             cx = tracker._median([p[1] for p in track])
             cy = tracker._median([p[2] for p in track])
             cover_override = renderer.cover_scale_crop_filter_with_center(src_w, src_h, target_w, target_h, cx, cy)
@@ -335,22 +312,22 @@ def prepare_render_job(
         "ass_file": ass_file,
         "subtitles": effective_subtitles,
         "overlay_title": title_text,
-        "reencode": settings.reencode,
-        "video_codec": "h264_nvenc" if settings.nvenc else "libx264",
+        "reencode": active_settings.reencode,
+        "video_codec": "h264_nvenc" if active_settings.nvenc else "libx264",
         "target_w": target_w,
         "target_h": target_h,
         "cover_filter_override": cover_override,
-        "loudnorm": settings.loudnorm,
-        "fade_in": settings.fade_in,
-        "fade_in_sec": settings.fade_in_sec,
-        "fade_out": settings.fade_out,
-        "fade_sec": settings.fade_sec,
-        "overlay_margin_top": settings.overlay_margin_top,
-        "overlay_fontsize": settings.overlay_fontsize,
-        "color_grading": settings.color_grade,
+        "loudnorm": active_settings.loudnorm,
+        "fade_in": active_settings.fade_in,
+        "fade_in_sec": active_settings.fade_in_sec,
+        "fade_out": active_settings.fade_out,
+        "fade_sec": active_settings.fade_sec,
+        "overlay_margin_top": active_settings.overlay_margin_top,
+        "overlay_fontsize": active_settings.overlay_fontsize,
+        "color_grading": active_settings.color_grade,
         "music_file": music_file,
-        "music_volume": settings.music_volume,
-        "blur_bg": settings.blur_bg,
+        "music_volume": active_settings.music_volume,
+        "blur_bg": active_settings.blur_bg,
     }
 
     return RenderJob(
@@ -358,14 +335,27 @@ def prepare_render_job(
         start_ts=start_abs,
         duration=dur,
         out_file=out_file,
-        job_id=str(idx),
+        job_id=h.reel_id or str(idx),
         kwargs=kwargs,
         skip_existing=skip_existing,
+        staging_dir=staging_dir,
+        cancel_token=cancel_token,
+        on_progress=on_progress,
+        on_log=on_log,
+        settings_obj=active_settings,
     )
 
 # ==============================================================================
 # 3. PIPELINE ORCHESTRATION
 # ==============================================================================
+
+def _find_transcription_file(directory: Path, stem_candidates: Tuple[str, ...], suffix: str) -> Path:
+    for cand in stem_candidates:
+        path = directory / f"{cand}{suffix}"
+        if path.exists():
+            return path
+    return directory / f"{stem_candidates[0]}{suffix}"
+
 
 def run_smart_pipeline(
     video_path: Path,
@@ -378,24 +368,30 @@ def run_smart_pipeline(
     force_rebuild: bool = False,
     prefix: Optional[str] = None,
     clip_index: Optional[int] = None,
+    run_tag: Optional[str] = None,
+    workspace: Optional[RunWorkspace] = None,
 ):
     """
     Setup der Pipeline: Validierung, Highlight-Generierung, Instanziierung der Domänen.
+    Nutzt RunWorkspace zur strikten Trennung von deliverables/ und work/.
     """
     video = video_path.resolve()
-    base_out_dir = (out_dir or settings.out_dir).resolve()
-    ensure_outdir(base_out_dir)
+    base_out_dir = (out_dir or settings.out_root or settings.out_dir).resolve()
 
-    # --- ARTIFACT MANAGER INITIALISIEREN ---
-    # Bei parallelen Einzel-Clip-Aufrufen (clip_index gesetzt) eigenes Work-Unterverzeichnis nutzen,
-    # damit keine Race-Conditions auf render_plan.json / metadata.json / pipeline.log entstehen.
-    work_root = (
-        base_out_dir / "work" / f"clip_{clip_index:02d}"
-        if clip_index is not None
-        else base_out_dir / "work"
-    )
-    am = ArtifactManager(base_work_dir=work_root, video_path=video, force_rebuild=force_rebuild)
-    am.log_step("Pipeline Initialization", "START", details=f"Video: {video.name}")
+    if workspace is not None:
+        ws = workspace
+    else:
+        ws = RunWorkspace(
+            out_root=base_out_dir,
+            video_path=video,
+            force_rebuild=force_rebuild,
+            run_tag=run_tag,
+        )
+        if run_tag:
+            base_ws = RunWorkspace(out_root=base_out_dir, video_path=video)
+            ws.link_or_copy_transcription_from(base_ws)
+
+    ws.log_step("Pipeline Initialization", "START", details=f"Video: {video.name}")
 
     # --- HARDWARE FALLBACK ---
     if settings.nvenc:
@@ -405,70 +401,92 @@ def run_smart_pipeline(
             settings.nvenc = False
 
     # Schritt 0: Automatische Transkription
+    stem_candidates = (video.stem, ws.video_slug)
     if not srt_input:
-        srt_input = am.get_path(f"{am.stem}.srt")
+        srt_input = _find_transcription_file(ws.transcription_dir, stem_candidates, ".srt")
     if not transcription_json:
-        transcription_json = am.get_path(f"{am.stem}.json")
+        transcription_json = _find_transcription_file(ws.transcription_dir, stem_candidates, ".json")
+
+    transcription_hash = ws.compute_stage_hash(
+        {
+            "whisper_model": settings.whisper_model,
+            "whisper_language": settings.whisper_language,
+            "align_model": settings.align_model,
+            "diarization_enabled": settings.diarization_enabled,
+        }
+    )
 
     if not srt_input.exists() or force_rebuild:
         logger.info(f"🎙️ Starte WhisperX für {video.name}...")
         t_start = time.time()
-        whisper_cmd = [
-            resolve_venv_binary("whisperx"), str(video),
-            "--model", settings.whisper_model,
-            "--output_dir", str(am.work_dir),
-            "--device", settings.whisper_device,
-            "--compute_type", settings.whisper_compute_type,
-            "--batch_size", str(settings.whisper_batch_size),
-            "--vad_onset", str(settings.vad_onset),
-            "--vad_offset", str(settings.vad_offset),
-        ]
-        if settings.whisper_language:
-            whisper_cmd.extend(["--language", settings.whisper_language])
-        if settings.align_model:
-            whisper_cmd.extend(["--align_model", settings.align_model])
-        if settings.diarization_enabled:
-            whisper_cmd.append("--diarize")
-            if settings.min_speakers:
-                whisper_cmd.extend(["--min_speakers", str(settings.min_speakers)])
-            if settings.max_speakers:
-                whisper_cmd.extend(["--max_speakers", str(settings.max_speakers)])
-        
-        whisper_env = os.environ.copy()
-        if settings.no_cudnn:
-            whisper_env["CT2_USE_CUDNN"] = "0"
+        whisper_cmd = build_whisperx_cmd(video, ws.transcription_dir, settings)
+        whisper_env = build_whisperx_env(no_cudnn=bool(settings.no_cudnn))
         run_command(whisper_cmd, env=whisper_env)
-        am.log_step("Transcription", "SUCCESS", duration_sec=time.time() - t_start)
+        srt_input = _find_transcription_file(ws.transcription_dir, stem_candidates, ".srt")
+        transcription_json = _find_transcription_file(ws.transcription_dir, stem_candidates, ".json")
+        ws.mark_stage_complete(
+            "transcription",
+            transcription_hash,
+            outputs={"srt": srt_input.name, "json": transcription_json.name},
+        )
+        ws.log_step("Transcription", "SUCCESS", duration_sec=time.time() - t_start)
     else:
-        am.log_step("Transcription", "SKIPPED", details="Artifacts already exist")
+        ws.log_step("Transcription", "SKIPPED", details="Artifacts already exist")
 
     # Schritt 1: Highlights generieren (LLM)
-    if spans_json is None:
-        final_spans_json = am.get_path(f"{am.stem}_highlights.json")
-    else:
-        final_spans_json = Path(spans_json)
-    if not final_spans_json.exists() or force_rebuild:
+    using_default_spans = spans_json is None
+    final_spans_json = ws.spans_json_path if using_default_spans else Path(spans_json)
+    editorial_hash = ws.compute_stage_hash(
+        {
+            "llm_provider": settings.llm_provider,
+            "target_count": settings.target_count,
+            "max_highlights": settings.max_highlights,
+            "span_min": settings.span_min,
+            "span_max": settings.span_max,
+            "span_target_min": settings.span_target_min,
+            "span_target_max": settings.span_target_max,
+            "title_min": settings.title_min,
+            "title_max": settings.title_max,
+            "spelling_mode": settings.spelling_mode,
+            "llm_titles": settings.llm_titles,
+        }
+    )
+
+    needs_editorial = (
+        force_rebuild
+        or not final_spans_json.exists()
+        or (
+            using_default_spans
+            and ws.manifest_path.exists()
+            and not ws.is_stage_fresh("editorial", editorial_hash, [final_spans_json])
+        )
+    )
+    if needs_editorial:
         logger.info(f"✨ Generiere Highlights, Spans & Captions aus {srt_input.name}...")
         t_start = time.time()
         res = generate_reel_spans(
             srt_input=srt_input,
-            work_dir=am.work_dir,
+            work_dir=ws.editorial_dir,
             settings_obj=settings,
             transcription_json=transcription_json,
-            force_rebuild=force_rebuild,
+            force_rebuild=force_rebuild or needs_editorial,
+            captions_out=ws.captions_md_path,
+            preview_out=ws.preview_html_path,
         )
 
         gen_spans = res.get("spans_json")
         if gen_spans and gen_spans.exists() and gen_spans.resolve() != final_spans_json.resolve():
+            final_spans_json.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(gen_spans, final_spans_json)
 
-        # Begleit-Artefakte (Captions & Review-Preview) direkt in den Ausgabeordner spiegeln
-        for key in ("captions_md", "preview_html"):
-            art = res.get(key)
-            if art and art.exists():
-                dst = base_out_dir / art.name
-                if art.resolve() != dst.resolve():
-                    shutil.copy(art, dst)
+        captions_art = res.get("captions_md")
+        if captions_art and captions_art.exists():
+            ws.sync_social_copy(captions_art)
+
+        preview_art = res.get("preview_html")
+        if preview_art and preview_art.exists() and preview_art.resolve() != ws.preview_html_path.resolve():
+            ws.review_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy(preview_art, ws.preview_html_path)
 
         if res.get("corrected_json") and res["corrected_json"].exists():
             transcription_json = res["corrected_json"]
@@ -477,9 +495,17 @@ def run_smart_pipeline(
         if res.get("sermon_srt") and res["sermon_srt"].exists():
             srt_input = res["sermon_srt"]
 
-        am.log_step("LLM Highlights", "SUCCESS", duration_sec=time.time() - t_start)
+        ws.mark_stage_complete(
+            "editorial",
+            editorial_hash,
+            outputs={
+                "spans_json": final_spans_json.name,
+                "captions_md": ws.captions_md_path.name if ws.captions_md_path.exists() else None,
+            },
+        )
+        ws.log_step("LLM Highlights", "SUCCESS", duration_sec=time.time() - t_start)
     else:
-        am.log_step("LLM Highlights", "SKIPPED", details="Artifact already exists")
+        ws.log_step("LLM Highlights", "SKIPPED", details="Artifact already exists")
 
     # 2. Parser & Daten laden
     hl_parser = HighlightParser()
@@ -539,65 +565,242 @@ def run_smart_pipeline(
             finalized_marks.append(finalized)
     marks = finalized_marks
     # -------------------------------
-    
+
+    render_hash = ws.compute_stage_hash(
+        {
+            "overlay_title": settings.overlay_title,
+            "overlay_fontsize": settings.overlay_fontsize,
+            "overlay_margin_top": settings.overlay_margin_top,
+            "blur_bg": settings.blur_bg,
+            "face_track": settings.face_track,
+            "color_grade": settings.color_grade,
+            "loudnorm": settings.loudnorm,
+            "ffmpeg_crf": settings.ffmpeg_crf,
+            "ffmpeg_preset": settings.ffmpeg_preset,
+            "music_volume": settings.music_volume,
+        }
+    )
+
     # --- ARTIFACT MANAGER: Render Plan speichern ---
     render_plan = {
         "video": str(video),
         "target_resolution": f"{target_w}x{target_h}",
         "music": str(music_file) if music_file else None,
         "clips": [
-            {"id": i, "start": h.start, "end": h.end, "title": h.label, "finalized": True} for i, h in enumerate(marks, 1)
-        ]
+            {
+                "id": i,
+                "reel_id": h.reel_id or f"reel_{i:02d}",
+                "filename": h.filename or build_reel_filename(i, h.label),
+                "start": h.start,
+                "end": h.end,
+                "title": h.label,
+                "finalized": True,
+            }
+            for i, h in enumerate(marks, 1)
+        ],
     }
-    save_json(am.get_path("render_plan.json"), render_plan)
-    am.save_metadata({"pipeline_version": "2.2", "model": settings.whisper_model})
+    plan_path = (
+        ws.render_dir / f"render_plan_clip_{clip_index:02d}.json"
+        if clip_index is not None
+        else ws.render_plan_path
+    )
+    save_json(plan_path, render_plan)
+    if clip_index is None:
+        ws.update_manifest({"pipeline_version": "2.5", "whisper_model": settings.whisper_model})
 
-    # 5. Iterative Vorbereitung & Batch Rendering
+    # 5. Iterative Vorbereitung & Batch Rendering (persistiert .ass/.srt & .part.mp4 in work/03_render/)
     t_start_render = time.time()
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_dir_path = Path(temp_dir)
-        render_jobs = []
-        
-        # Phase 1: Vorbereitung (Tracking etc.) - Sequentiell, da Tracking auch GPU nutzt
-        logger.info("🎬 Bereite Render-Jobs vor (Tracking & Analyse)...")
-        for local_idx, h in enumerate(marks, start=1):
-            job_idx = clip_index if (clip_index is not None and len(marks) == 1) else local_idx
-            job = prepare_render_job(
-                idx=job_idx,
-                h=h,
-                video_path=video,
-                out_dir=base_out_dir,
-                json_path=transcription_json,
-                temp_dir_path=temp_dir_path,
-                src_w=src_w,
-                src_h=src_h,
-                target_w=target_w,
-                target_h=target_h,
-                renderer=renderer,
-                tracker=tracker,
-                sub_processor=sub_processor,
-                music_file=music_file,
-                subtitles_path=subtitles,
-                prefix=prefix,
-                skip_existing=not force_rebuild,
-            )
-            render_jobs.append(job)
-            
-        # Phase 2: Batch Rendering - Parallel mit GPU-Semaphore
-        logger.info(f"⚡ Starte paralleles Batch-Rendering für {len(render_jobs)} Clips...")
-        rendered_files = run_batch_render(render_jobs)
-        if render_jobs and len(rendered_files) < len(render_jobs):
-            am.log_step(
-                "Video Rendering",
-                "FAILED",
-                duration_sec=time.time() - t_start_render,
-                details=f"{len(rendered_files)}/{len(render_jobs)} clips rendered",
-            )
-            raise RuntimeError(
-                f"Rendering fehlgeschlagen: nur {len(rendered_files)}/{len(render_jobs)} Clips erfolgreich gerendert."
-            )
+    render_jobs = []
+    skip_existing = not force_rebuild
+    if clip_index is None and ws.manifest_path.exists():
+        manifest_render = (ws.load_manifest().get("stages") or {}).get("render") or {}
+        if manifest_render.get("config_hash") and manifest_render.get("config_hash") != render_hash:
+            skip_existing = False
 
-    am.log_step("Video Rendering", "SUCCESS", duration_sec=time.time() - t_start_render, details=f"{len(rendered_files)} clips rendered")
+    # Phase 1: Vorbereitung (Tracking etc.) - Sequentiell, da Tracking auch GPU nutzt
+    logger.info("🎬 Bereite Render-Jobs vor (Tracking & Analyse)...")
+    for local_idx, h in enumerate(marks, start=1):
+        job_idx = clip_index if (clip_index is not None and len(marks) == 1) else local_idx
+        job = prepare_render_job(
+            idx=job_idx,
+            h=h,
+            video_path=video,
+            out_dir=ws.deliverables_dir,
+            json_path=transcription_json,
+            temp_dir_path=ws.render_dir,
+            src_w=src_w,
+            src_h=src_h,
+            target_w=target_w,
+            target_h=target_h,
+            renderer=renderer,
+            tracker=tracker,
+            sub_processor=sub_processor,
+            music_file=music_file,
+            subtitles_path=subtitles,
+            prefix=prefix,
+            skip_existing=skip_existing,
+            staging_dir=ws.render_dir,
+        )
+        render_jobs.append(job)
+
+    # Phase 2: Batch Rendering - Parallel mit GPU-Semaphore
+    logger.info(f"⚡ Starte paralleles Batch-Rendering für {len(render_jobs)} Clips...")
+    rendered_files = run_batch_render(render_jobs)
+    if render_jobs and len(rendered_files) < len(render_jobs):
+        ws.log_step(
+            "Video Rendering",
+            "FAILED",
+            duration_sec=time.time() - t_start_render,
+            details=f"{len(rendered_files)}/{len(render_jobs)} clips rendered",
+        )
+        raise RuntimeError(
+            f"Rendering fehlgeschlagen: nur {len(rendered_files)}/{len(render_jobs)} Clips erfolgreich gerendert."
+        )
+
+    if clip_index is None:
+        ws.prune_stale_deliverables([job.out_file.name for job in render_jobs])
+        ws.mark_stage_complete(
+            "render",
+            render_hash,
+            outputs={"clips": [job.out_file.name for job in render_jobs]},
+        )
+
+    ws.log_step(
+        "Video Rendering",
+        "SUCCESS",
+        duration_sec=time.time() - t_start_render,
+        details=f"{len(rendered_files)} clips rendered",
+    )
+    return ws
+
+
+def render_prepared_clips(
+    *,
+    video_path: Path,
+    clip_items: Sequence[Dict[str, Any]],
+    workspace: RunWorkspace,
+    music_dir: Optional[Path] = None,
+    force_rebuild: bool = False,
+) -> List[Path]:
+    """Render all pre-validated clips of a video in a single in-process batch pass.
+
+    Probes source video geometry once, instantiates FaceTracker/FFmpegRenderer/
+    SubtitleProcessor once, prepares all RenderJobs into ``workspace.render_dir``,
+    and dispatches a single ``run_batch_render(jobs)`` call (zero nested pools).
+    """
+    video = Path(video_path).resolve()
+    if settings.nvenc:
+        available = detect_available_nvenc_codecs()
+        if "h264_nvenc" not in available:
+            logger.warning(
+                "NVENC 'h264_nvenc' nicht verfügbar. Automatischer Fallback auf CPU (libx264)."
+            )
+            settings.nvenc = False
+
+    src_w, src_h = probe_wh(video)
+    target_w, target_h = 1080, 1920
+
+    effective_music_dir = music_dir or settings.music_dir
+    music_file = get_random_music(effective_music_dir) if effective_music_dir else None
+    if music_file:
+        logger.info(f"🎵 Nutze Hintergrundmusik: {music_file.name}")
+
+    renderer = FFmpegRenderer()
+    tracker = FaceTracker()
+    sub_processor = SubtitleProcessor()
+
+    render_hash = workspace.compute_stage_hash(
+        {
+            "overlay_title": settings.overlay_title,
+            "overlay_fontsize": settings.overlay_fontsize,
+            "overlay_margin_top": settings.overlay_margin_top,
+            "blur_bg": settings.blur_bg,
+            "face_track": settings.face_track,
+            "color_grade": settings.color_grade,
+            "loudnorm": settings.loudnorm,
+            "ffmpeg_crf": settings.ffmpeg_crf,
+            "ffmpeg_preset": settings.ffmpeg_preset,
+            "music_volume": settings.music_volume,
+        }
+    )
+
+    skip_existing = not force_rebuild
+    if workspace.manifest_path.exists():
+        manifest_render = (workspace.load_manifest().get("stages") or {}).get("render") or {}
+        if manifest_render.get("config_hash") and manifest_render.get("config_hash") != render_hash:
+            skip_existing = False
+
+    render_plan = {
+        "video": str(video),
+        "target_resolution": f"{target_w}x{target_h}",
+        "music": str(music_file) if music_file else None,
+        "clips": [
+            {
+                "id": item["idx"],
+                "reel_id": item.get("reel_id") or f"reel_{item['idx']:02d}",
+                "filename": item.get("filename")
+                or build_reel_filename(item["idx"], item["title"]),
+                "start": item["start"],
+                "end": item["end"],
+                "title": item["title"],
+                "finalized": True,
+            }
+            for item in clip_items
+        ],
+    }
+    save_json(workspace.render_plan_path, render_plan)
+    workspace.update_manifest({"pipeline_version": "2.5", "whisper_model": settings.whisper_model})
+
+    t_start = time.time()
+    render_jobs: List[RenderJob] = []
+    for item in clip_items:
+        idx = int(item["idx"])
+        highlight = Highlight(
+            start=float(item["start"]),
+            end=float(item["end"]),
+            label=str(item["title"]),
+            finalized=bool(item.get("finalized", True)),
+            reel_id=item.get("reel_id") or f"reel_{idx:02d}",
+            filename=item.get("filename") or build_reel_filename(idx, str(item["title"])),
+        )
+        srt_arg = item.get("final_srt_arg")
+        json_arg = item.get("final_json_arg")
+        job = prepare_render_job(
+            idx=idx,
+            h=highlight,
+            video_path=video,
+            out_dir=workspace.deliverables_dir,
+            json_path=Path(json_arg) if json_arg else None,
+            temp_dir_path=workspace.render_dir,
+            src_w=src_w,
+            src_h=src_h,
+            target_w=target_w,
+            target_h=target_h,
+            renderer=renderer,
+            tracker=tracker,
+            sub_processor=sub_processor,
+            music_file=music_file,
+            subtitles_path=Path(srt_arg) if srt_arg else None,
+            skip_existing=skip_existing,
+            staging_dir=workspace.render_dir,
+        )
+        render_jobs.append(job)
+
+    logger.info(f"⚡ Starte paralleles Batch-Rendering für {len(render_jobs)} Clips...")
+    rendered_files = run_batch_render(render_jobs)
+    workspace.prune_stale_deliverables([job.out_file.name for job in render_jobs])
+    workspace.mark_stage_complete(
+        "render",
+        render_hash,
+        outputs={"clips": [p.name for p in rendered_files]},
+    )
+    workspace.log_step(
+        "Video Rendering",
+        "SUCCESS" if len(rendered_files) == len(render_jobs) else "PARTIAL",
+        duration_sec=time.time() - t_start,
+        details=f"{len(rendered_files)}/{len(render_jobs)} clips rendered",
+    )
+    return rendered_files
 
 if __name__ == "__main__":
     # Fallback-Aufruf für Kompatibilität

@@ -15,22 +15,18 @@ from typing import List, Optional
 from loguru import logger
 
 # Import der Kern-Pipeline
-from video_highlight_pipeline_smart import run_smart_pipeline
+from core.artifacts import slugify_identifier
 from core.config import load_dotenv_into_environ, load_yaml_defaults, settings
 from core.llm_client import UnifiedLLM
+from core.logging_setup import setup_logging as configure_core_logging
 from domains.highlights.parser import HighlightParser
 from domains.video.hardware import detect_available_nvenc_codecs
+from video_highlight_pipeline_smart import run_smart_pipeline
 
 
 def setup_logging(verbose: bool):
-    """Konfiguriert das Logging-Level."""
-    logger.remove()
-    level = "DEBUG" if verbose else "INFO"
-    logger.add(
-        sys.stderr,
-        level=level,
-        format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>"
-    )
+    """Konfiguriert das Logging-Level und die Stdlib-Bridge."""
+    configure_core_logging(verbose=verbose, intercept_stdlib=True)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -63,8 +59,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument(
         "--out_dir",
-        default=str(settings.out_dir),
-        help=f"Ausgabeverzeichnis für die Clips (Standard: {settings.out_dir})."
+        default=str(settings.out_root or settings.out_dir),
+        help=f"Ausgabe-Root-Verzeichnis für Deliverables & Work-Ordner (Standard: {settings.out_root or settings.out_dir})."
+    )
+    parser.add_argument(
+        "--run-tag",
+        default=None,
+        help="Optionales Tag für versionierte Läufe (<video_slug>__<tag>), teilt Transkription mit dem Basis-Lauf."
     )
     parser.add_argument(
         "--transcription_json",
@@ -210,8 +211,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             logger.warning("NVENC 'h264_nvenc' nicht verfügbar. Automatischer Fallback auf CPU (libx264).")
 
     out_dir = Path(args.out_dir)
-    spans_json = Path(args.spans_json) if args.spans_json else out_dir / f"{video_path.stem}_highlights.json"
-    
+    explicit_spans_json = Path(args.spans_json) if args.spans_json else None
+    video_slug = slugify_identifier(video_path.stem, max_len=48)
+    run_name = (
+        f"{video_slug}__{slugify_identifier(args.run_tag, max_len=24)}"
+        if args.run_tag
+        else video_slug
+    )
+    planned_root = out_dir / run_name
+    spans_json_preview = (
+        explicit_spans_json
+        if explicit_spans_json is not None
+        else planned_root / "work" / "02_editorial" / "reel_spans.json"
+    )
+
     # Dry Run Logik
     if args.dry_run:
         logger.info("=== DRY RUN MODE ===")
@@ -223,7 +236,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 logger.info(f"  {key}: [VERSTECKT]")
             else:
                 logger.info(f"  {key}: {value}")
-            
+
         logger.info("Geplante Pipeline-Schritte:")
         preflight = UnifiedLLM.from_settings(settings).preflight_check()
         logger.info(
@@ -233,13 +246,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         for err in preflight.get("errors", []):
             logger.warning(f"  - LLM Hinweis: {err}")
         logger.info(f"  - Quellvideo: {video_path}")
-        logger.info(f"  - Ausgabeverzeichnis: {out_dir}")
-        
-        if spans_json.exists():
-            logger.info(f"  - Highlights-Datei gefunden: {spans_json}")
+        logger.info(f"  - Deliverables: {planned_root / 'deliverables'}")
+        logger.info(f"  - Work-Ordner:  {planned_root / 'work'}")
+
+        if spans_json_preview.exists():
+            logger.info(f"  - Highlights-Datei gefunden: {spans_json_preview}")
             parser_hl = HighlightParser()
             try:
-                marks = parser_hl.load_highlights_from_json(spans_json)
+                marks = parser_hl.load_highlights_from_json(spans_json_preview)
                 logger.info(f"  - Geplante Clips ({len(marks)}):")
                 for idx, m in enumerate(marks, start=1):
                     end_str = f" bis {m.end}s" if m.end else " (Endzeit wird berechnet)"
@@ -248,23 +262,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                 logger.warning(f"  - Konnte Highlights nicht parsen: {e}")
         else:
             logger.info(f"  - Highlights-Datei fehlt. Wird generiert aus: {args.srt_input or 'WhisperX Auto-Transkription'}")
-            
+
         logger.info("Dry-run erfolgreich beendet. Keine Videoverarbeitung wurde gestartet.")
         return 0
 
     logger.info("Starte PythonReels Pipeline...")
-    
+
     try:
-        run_smart_pipeline(
-            video_path=video_path,
-            spans_json=spans_json,
-            srt_input=Path(args.srt_input) if args.srt_input else None,
-            out_dir=out_dir,
-            transcription_json=Path(args.transcription_json) if args.transcription_json else None,
-            music_dir=Path(args.music_dir) if args.music_dir else None,
-            subtitles=Path(args.subtitles) if args.subtitles else None,
-            force_rebuild=args.force,
-        )
+        pipeline_kwargs = {
+            "video_path": video_path,
+            "spans_json": explicit_spans_json,
+            "srt_input": Path(args.srt_input) if args.srt_input else None,
+            "out_dir": out_dir,
+            "transcription_json": Path(args.transcription_json) if args.transcription_json else None,
+            "music_dir": Path(args.music_dir) if args.music_dir else None,
+            "subtitles": Path(args.subtitles) if args.subtitles else None,
+            "force_rebuild": args.force,
+        }
+        if args.run_tag:
+            pipeline_kwargs["run_tag"] = args.run_tag
+        run_smart_pipeline(**pipeline_kwargs)
         logger.success("Pipeline erfolgreich abgeschlossen!")
         return 0
     except Exception as e:

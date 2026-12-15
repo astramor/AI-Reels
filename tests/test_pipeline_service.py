@@ -1,0 +1,200 @@
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from core.commands import CancelledError, CancelToken
+from core.config import Settings, settings as global_settings
+from core.service import PipelineEvent, PipelineService
+from domains.video.renderer import FFmpegRenderer, RenderJob, render_with_retry, run_batch_render
+
+
+def test_ffmpeg_renderer_uses_injected_settings_without_reading_global():
+    custom = Settings(
+        ffmpeg_crf=24,
+        ffmpeg_preset="fast",
+        ffmpeg_audio_bitrate="128k",
+        audio_denoise=False,
+    )
+    renderer = FFmpegRenderer(settings_obj=custom)
+    cmd = renderer.build_ffmpeg_cmd(
+        input_video=Path("in.mp4"),
+        start_ts=0.0,
+        duration=15.0,
+        out_file=Path("out.mp4"),
+        loudnorm=True,
+    )
+    assert cmd[cmd.index("-crf") + 1] == "24"
+    assert cmd[cmd.index("-preset") + 1] == "fast"
+    assert cmd[cmd.index("-b:a") + 1] == "128k"
+    assert "afftdn" not in cmd[cmd.index("-af") + 1]
+
+
+def test_render_with_retry_aborts_immediately_on_cancel_without_retry_storm(tmp_path):
+    token = CancelToken(run_id="cancel-test")
+    staging = tmp_path / "work" / "03_render"
+    deliverables = tmp_path / "deliverables"
+    staging.mkdir(parents=True)
+    deliverables.mkdir(parents=True)
+
+    attempts = []
+
+    def fake_streaming(self, cmd, *, duration_sec=None, on_progress=None, on_log=None, cancel_token=None):
+        attempts.append(cmd)
+        part = Path(cmd[-1])
+        part.write_bytes(b"partial-encode")
+        if on_progress:
+            on_progress(25.0)
+        token.cancel(terminate_processes=False)
+        raise CancelledError("cancelled mid-encode")
+
+    progress_seen = []
+    job = RenderJob(
+        input_video=tmp_path / "in.mp4",
+        start_ts=0.0,
+        duration=20.0,
+        out_file=deliverables / "reel_01_Test.mp4",
+        job_id="reel_01",
+        max_retries=3,
+        staging_dir=staging,
+        cancel_token=token,
+        on_progress=progress_seen.append,
+    )
+
+    with patch.object(FFmpegRenderer, "run_ffmpeg_streaming", fake_streaming):
+        with pytest.raises(CancelledError):
+            render_with_retry(job)
+
+    assert len(attempts) == 1
+    assert progress_seen == [25.0]
+    assert not (deliverables / "reel_01_Test.mp4").exists()
+    assert list(staging.glob("*.part.mp4")) == []
+
+
+def test_run_batch_render_propagates_cancelled_error_and_uses_isolated_semaphore(tmp_path):
+    token = CancelToken(run_id="batch-cancel")
+    token.cancel(terminate_processes=False)
+    job = RenderJob(
+        input_video=tmp_path / "in.mp4",
+        start_ts=0.0,
+        duration=10.0,
+        out_file=tmp_path / "out.mp4",
+        job_id="1",
+        cancel_token=token,
+    )
+    with pytest.raises(CancelledError):
+        run_batch_render([job], max_parallel=1, cancel_token=token)
+
+
+def test_pipeline_service_isolates_settings_from_global():
+    original_crf = global_settings.ffmpeg_crf
+    custom = Settings(ffmpeg_crf=27, target_count=3)
+    svc = PipelineService(settings_obj=custom)
+
+    svc.settings.ffmpeg_crf = 29
+    assert global_settings.ffmpeg_crf == original_crf
+    assert custom.ffmpeg_crf == 27
+
+
+def test_pipeline_service_save_edited_spans_syncs_json_captions_and_preview(tmp_path):
+    video = tmp_path / "sermon.mp4"
+    video.write_bytes(b"fake-video")
+    svc = PipelineService(settings_obj=Settings(span_min=15, max_window=60.0))
+    ws = svc.open_workspace(video, out_root=tmp_path / "output")
+
+    edited = [
+        {
+            "reel_id": "reel_01",
+            "start": "00:00:10.000",
+            "end": "00:00:32.000",
+            "title": "Neuer starker Titel!",
+            "monday": {"headline": "Montag Neu", "body": "Neuer Montagstext #Test"},
+            "friday": {"headline": "Freitag Neu", "body": "Neuer Freitagstext #Test"},
+            "finalized": True,
+        }
+    ]
+    paths = svc.save_edited_spans(ws, edited)
+
+    saved_spans = json.loads(paths["spans_json"].read_text(encoding="utf-8"))
+    assert len(saved_spans) == 1
+    assert saved_spans[0]["reel_id"] == "reel_01"
+    assert saved_spans[0]["filename"] == "reel_01_Neuer_starker_Titel.mp4"
+
+    md_text = paths["captions_md"].read_text(encoding="utf-8")
+    assert "### Reel 1: Neuer starker Titel!" in md_text
+    assert "**Video:** `reel_01_Neuer_starker_Titel.mp4`" in md_text
+    assert "Neuer Montagstext" in md_text
+
+    assert paths["preview_html"].exists()
+    assert "../../deliverables/reel_01_Neuer_starker_Titel.mp4" in paths["preview_html"].read_text(
+        encoding="utf-8"
+    )
+
+
+def test_pipeline_service_selective_single_reel_rerender_preserves_other_deliverables(
+    tmp_path, monkeypatch
+):
+    video = tmp_path / "sermon.mp4"
+    video.write_bytes(b"fake-video")
+    events: list[PipelineEvent] = []
+    svc = PipelineService(
+        settings_obj=Settings(blur_bg=True, span_min=15, max_window=60.0),
+        event_callback=events.append,
+    )
+    ws = svc.open_workspace(video, out_root=tmp_path / "output")
+
+    spans = [
+        {
+            "reel_id": "reel_01",
+            "filename": "reel_01_First.mp4",
+            "start": "00:00:05.000",
+            "end": "00:00:25.000",
+            "title": "First!",
+            "monday": {"headline": "M1", "body": "B1"},
+            "friday": {"headline": "F1", "body": "B1"},
+            "finalized": True,
+        },
+        {
+            "reel_id": "reel_02",
+            "filename": "reel_02_Second.mp4",
+            "start": "00:00:35.000",
+            "end": "00:00:57.000",
+            "title": "Second!",
+            "monday": {"headline": "M2", "body": "B2"},
+            "friday": {"headline": "F2", "body": "B2"},
+            "finalized": True,
+        },
+    ]
+    svc.save_edited_spans(ws, spans)
+
+    # Pre-existing reel_01 must remain untouched when only reel_02 is re-rendered
+    existing_reel_1 = ws.deliverables_dir / "reel_01_First.mp4"
+    existing_reel_1.write_bytes(b"keep-reel-1")
+
+    rendered_job_ids = []
+
+    def fake_batch_render(jobs, max_parallel=None, *, cancel_token=None):
+        out = []
+        for j in jobs:
+            rendered_job_ids.append(j.job_id)
+            if j.on_progress:
+                j.on_progress(50.0)
+                j.on_progress(100.0)
+            j.out_file.parent.mkdir(parents=True, exist_ok=True)
+            j.out_file.write_bytes(b"new-reel-2")
+            out.append(j.out_file)
+        return out
+
+    monkeypatch.setattr("core.service.probe_wh", lambda p: (1920, 1080))
+    monkeypatch.setattr("core.service.run_batch_render", fake_batch_render)
+
+    outputs = svc.render_reels(video, ws, reel_ids=["reel_02"])
+    assert [p.name for p in outputs] == ["reel_02_Second.mp4"]
+    assert rendered_job_ids == ["reel_02"]
+    assert existing_reel_1.read_bytes() == b"keep-reel-1"
+    assert (ws.deliverables_dir / "reel_02_Second.mp4").read_bytes() == b"new-reel-2"
+
+    progress_events = [e for e in events if e.stage == "render" and e.status == "progress"]
+    assert [e.pct for e in progress_events] == [50.0, 100.0]
+    assert all(e.reel_id == "reel_02" for e in progress_events)

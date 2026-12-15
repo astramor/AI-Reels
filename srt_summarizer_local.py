@@ -20,7 +20,6 @@ Ausgaben:
 
 import argparse
 import json
-import math
 import os
 import pathlib
 import re
@@ -62,19 +61,9 @@ from domains.transcription.processor import (
     detect_sermon_window,
     filter_sermon_items,
 )
-
-
-_SERMON_TIME_RE = re.compile(r"\d+(?:\.\d+)?(?::\d+(?:\.\d+)?){0,2}")
-
-
-def _parse_sermon_boundary(value: str, label: str) -> float:
-    text = str(value).strip()
-    if not _SERMON_TIME_RE.fullmatch(text):
-        raise ValueError(f"Ungültige {label}: {value!r}")
-    parsed = parse_time_to_seconds(text)
-    if not math.isfinite(parsed) or parsed < 0:
-        raise ValueError(f"Ungültige {label}: {value!r}")
-    return parsed
+from domains.transcription.whisperx_runner import (
+    parse_sermon_boundary as _parse_sermon_boundary,
+)
 
 
 def srt_items(path):

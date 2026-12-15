@@ -311,17 +311,16 @@ LOGIK & REGELN:
 1. SPRACHE: Perfektes, natürliches Deutsch! Immer in der "Du" oder "Ihr" Form.
 2. ROLLENKLÄRUNG: Du sprichst als das "Wir" der Gemeinde. Tu NIEMALS so, als wärst du selbst der Pastor!
 3. VERBOTEN: Nutze KEINE Floskeln wie "Hey liebe Gemeinde" oder "Hallo". Steig direkt mit dem Video-Gedanken ein!
-4. Nutze das Video als Brücke zur Gottesdienst-Einladung.
-5. ZEITLICHE LOGIK: Der Post erscheint Freitag, der Gottesdienst ist am Sonntag.
+4. Nutze das Video als Brücke zur Gottesdienst-Einladung und variiere den Stil. Inspirationen für Variation:
+   - "Diesen Sonntag greifen wir das auf. Gemeinsam, mit klarer Predigt, guter Musik und frischem Kaffee. Sehen wir uns am Sonntag? Schreib es kurz in die Kommentare."
+   - (Falls Familiengottesdienst:) "Am Sonntag feiern wir gemeinsam Familiengottesdienst. Komm gerne dazu! Musik · ☕ Kaffee · Familiengottesdienst"
+   - "Komm diesen Sonntag vorbei, atme durch und richte den Blick neu aus. Dazu: Musik und frischer Kaffee. Wir freuen uns auf dich!"
+5. WICHTIG: Der feste Info-Block mit Datum, Adresse (Wallbergstraße 10-12, Mering), Thema, Predigt sowie Kindergottesdienst-/Kaffee-Hinweis wird automatisch unter deinen Text angehängt. Wiederhole diesen Faktenblock NICHT selbst.
 6. HASHTAGS: Beende den Post auf einer eigenen Zeile IMMER mit diesen Standard-Hashtags: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere thematisch passende Hashtags anhängen, keine Duplikate).
 
 FORMAT (Strikt - Halte dich EXAKT an diese Struktur, drucke KEINE eckigen Klammern aus!):
 HEADLINE: Deine Vorfreude-Überschrift
-BODY: Dein Text + Einladung
-
-📅 Wann: Das Datum und die Uhrzeit
-🗣️ Predigt: Der Prediger
-✨ Specials: Die Specials (Nur wenn welche vorhanden sind, sonst weglassen)
+BODY: Dein einladender Text ohne Faktenblock
 
 #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag
 """
@@ -362,13 +361,17 @@ Specials: {next_specials}
 VORGABEN FÜR DEN STIL:
 - Perfektes, fehlerfreies, natürliches Deutsch in der "Du"- oder "Ihr"-Form.
 - Keine abgedroschenen Begrüßungen ("Hallo Gemeinde"). Beginne direkt mit dem Video-Gedanken.
-- Warm, echt und einladend (70–115 Wörter im Haupttext).
-- Präsentiere die Sonntags-Fakten nur dann als Faktenblock, wenn konkrete Angaben vorliegen (keine generischen Platzhalter erfinden).
+- Warm, echt und einladend (60–100 Wörter im Haupttext).
+- VARIATION: Orientiere dich stilistisch an unterschiedlichen Einladungsformen (nicht wörtlich kopieren, sondern passend zum Clip variieren):
+  * Brücke + Frage: "Diesen Sonntag greifen wir das auf. Gemeinsam, mit klarer Predigt, guter Musik und frischem Kaffee. Sehen wir uns am Sonntag? Schreib es kurz in die Kommentare."
+  * Familiengottesdienst (nur wenn Thema/Info Familiengottesdienst nennt): "Am Sonntag feiern wir gemeinsam Familiengottesdienst. Komm gerne dazu! Musik · ☕ Kaffee · Familiengottesdienst"
+  * Durchatmen & Ausrichten: "Komm diesen Sonntag vorbei, atme durch und richte den Blick neu aus. Dazu: Musik und frischer Kaffee. Wir freuen uns auf dich!"
+- WICHTIG: Der feste Info-Block mit Datum, Adresse (Wallbergstraße 10-12, Mering), Thema/Predigt und Kindergottesdienst-/Kaffee-Hinweis wird automatisch unter deinem Text ergänzt. Schreibe keinen eigenen Faktenblock.
 - HASHTAGS: Schließe auf einer eigenen Zeile IMMER mit diesen Standard-Hashtags ab: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere thematisch passende Hashtags ergänzen, keine Duplikate).
 
 GIB GENAU DIESES FORMAT AUS (ohne eckige Klammern):
 HEADLINE: Stimmungsvolle Headline
-BODY: Dein Text, die Einladung, ggf. die Fakten und die Standard-Hashtags
+BODY: Dein einladender Text und die Standard-Hashtags
 """
 
 # ==============================================================================
@@ -489,9 +492,14 @@ REGELN FÜR `monday_caption` (Montagmorgen-Impuls):
 
 REGELN FÜR `friday_caption` (Freitagabend-Einladung zum Sonntag):
 1. Perfektes, fehlerfreies Deutsch in der "Du"- oder "Ihr"-Form; keine Floskeln ("Hallo Gemeinde").
-2. 70 bis 115 Wörter im Haupttext: greife den konkreten Video-Gedanken auf und leite herzlich zum Sonntag über.
-3. Sonntags-Fakten: Nur wenn in `<sunday_info>` konkrete Daten (`has_real_data: true`) stehen, füge einen übersichtlichen Faktenblock (Wann, Predigt, Thema, Specials) hinzu. Wenn `has_real_data: false`, lade herzlich und natürlich ohne erfundene Platzhalter ("Unser Team") ein.
-4. Schließe am Ende auf eigener Zeile IMMER mit diesen Standard-Hashtags ab: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere passende Hashtags, keine Duplikate)."""
+2. 60 bis 100 Wörter im Haupttext: greife den konkreten Video-Gedanken auf und leite herzlich zum Sonntag über.
+3. VARIATION: Nutze unterschiedliche Einladungs-Stile über die Clips hinweg (frei variieren, nicht mechanisch wiederholen):
+   - Brücke + Kommentarfrage (z. B. "Diesen Sonntag greifen wir das auf. Gemeinsam, mit klarer Predigt, guter Musik und frischem Kaffee. Sehen wir uns am Sonntag? Schreib es kurz in die Kommentare.")
+   - Familiengottesdienst (nur wenn `<sunday_info>` auf Familiengottesdienst hinweist, z. B. "Am Sonntag feiern wir gemeinsam Familiengottesdienst. Komm gerne dazu! Musik · ☕ Kaffee · Familiengottesdienst")
+   - Durchatmen & Blick neu ausrichten (z. B. "Komm diesen Sonntag vorbei, atme durch und richte den Blick neu aus. Dazu: Musik und frischer Kaffee. Wir freuen uns auf dich!")
+4. WICHTIG: Der feste Info-Block mit Datum, Adresse (Wallbergstraße 10-12, Mering), Thema/Predigt und Kindergottesdienst-/Kaffee-Hinweis wird automatisch unter dem Text angehängt – schreibe KEINEN eigenen Faktenblock und erfinde keine Platzhalter.
+5. Alle {clip_count} Friday-Captions müssen sich in Einstieg, Einladungs-Ton und Abschluss spürbar voneinander unterscheiden!
+6. Schließe am Ende auf eigener Zeile IMMER mit diesen Standard-Hashtags ab: #ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag (optional 1–2 weitere passende Hashtags, keine Duplikate)."""
 
 BATCH_CONTENT_USER_PROMPT = """Erstelle für alle {clip_count} finalen Clips Titel, Monday-Caption und Friday-Caption in einem konsistenten, abwechslungsreichen Paket.
 

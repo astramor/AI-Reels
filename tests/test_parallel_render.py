@@ -286,8 +286,10 @@ def test_run_smart_pipeline_uses_clip_index_for_filename_and_isolated_work_dir(
 
     assert len(captured_jobs) == 1
     assert captured_jobs[0].out_file.name == "predigt_03_Starker_Titel.mp4"
+    assert captured_jobs[0].out_file.parent == out_dir / "sermon" / "deliverables"
+    assert captured_jobs[0].staging_dir == out_dir / "sermon" / "work" / "03_render"
     assert captured_jobs[0].skip_existing is True
-    assert (out_dir / "work" / "clip_03" / "sermon" / "render_plan.json").exists()
+    assert (out_dir / "sermon" / "work" / "03_render" / "render_plan_clip_03.json").exists()
 
 
 def test_batch_render_clip_calls_in_process_with_clean_prefix_and_clip_index(

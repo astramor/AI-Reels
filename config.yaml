@@ -2,7 +2,7 @@
 
 # --- Pfade ---
 input_dir: "input"
-out_root: "."
+out_root: "output"
 manifest: "sermon_windows.yaml"
 
 # --- Whisper (Transkription) ---

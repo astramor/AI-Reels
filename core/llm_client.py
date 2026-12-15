@@ -8,6 +8,8 @@ import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
+from loguru import logger
+
 try:
     from ollama import Client as OllamaClient
 except ImportError:
@@ -983,7 +985,7 @@ class UnifiedLLM:
             except Exception as e:
                 err_kind = _classify_provider_error(e)
                 self.last_error = f"{provider}/{model} ({err_kind}): {e}"
-                print(f"❌ Gemini Error [{err_kind}]: {e}")
+                logger.error(f"❌ Gemini Error [{err_kind}]: {e}")
                 return ""
         elif provider in ("openrouter", "openai", "llama-server"):
             try:
@@ -1072,13 +1074,13 @@ class UnifiedLLM:
                                 retry_e = final_e
                         err_kind = _classify_provider_error(retry_e)
                         self.last_error = f"{provider}/{model} ({err_kind}): {retry_e}"
-                        print(
+                        logger.error(
                             f"❌ {provider} Error [{err_kind}] after compatibility retry: {retry_e}"
                         )
                         return ""
                 err_kind = _classify_provider_error(e)
                 self.last_error = f"{provider}/{model} ({err_kind}): {e}"
-                print(f"❌ {provider} Error [{err_kind}]: {e}")
+                logger.error(f"❌ {provider} Error [{err_kind}]: {e}")
                 return ""
         else:
             try:
@@ -1113,7 +1115,7 @@ class UnifiedLLM:
             except Exception as e:
                 err_kind = _classify_provider_error(e)
                 self.last_error = f"{provider}/{model} ({err_kind}): {e}"
-                print(f"❌ Ollama Error [{err_kind}]: {e}")
+                logger.error(f"❌ Ollama Error [{err_kind}]: {e}")
                 return ""
 
     def chat(
@@ -1136,7 +1138,7 @@ class UnifiedLLM:
                 primary, sys_p, user_p, temp=temp, max_tokens=max_tokens, **extra_kwargs
             )
         except Exception as e:
-            print(f"❌ Provider {primary} nicht verfügbar: {e}")
+            logger.error(f"❌ Provider {primary} nicht verfügbar: {e}")
             text = ""
 
         if not text and (self.provider_explicit or self.model_explicit):
@@ -1147,7 +1149,7 @@ class UnifiedLLM:
 
         if not text and self.fallback_provider and self.fallback_provider != primary:
             if self.fallback_provider in ("openrouter", "openai", "gemini"):
-                print(
+                logger.warning(
                     f"⚠️ Switching to cloud fallback provider: {self.fallback_provider}"
                 )
             try:
@@ -1160,7 +1162,7 @@ class UnifiedLLM:
                     **extra_kwargs,
                 )
             except Exception as e:
-                print(
+                logger.error(
                     f"❌ Fallback-Provider {self.fallback_provider} nicht verfügbar: {e}"
                 )
                 text = ""
@@ -1189,7 +1191,7 @@ class UnifiedLLM:
         try:
             text = self._chat_with_provider(primary, sys_p, user_p, **call_kwargs)
         except Exception as e:
-            print(f"❌ Provider {primary} nicht verfügbar: {e}")
+            logger.error(f"❌ Provider {primary} nicht verfügbar: {e}")
             text = ""
 
         if not text and (self.provider_explicit or self.model_explicit):
@@ -1200,7 +1202,7 @@ class UnifiedLLM:
 
         if not text and self.fallback_provider and self.fallback_provider != primary:
             if self.fallback_provider in ("openrouter", "openai", "gemini"):
-                print(
+                logger.warning(
                     f"⚠️ Switching to cloud fallback provider: {self.fallback_provider}"
                 )
             try:
@@ -1211,7 +1213,7 @@ class UnifiedLLM:
                     **call_kwargs,
                 )
             except Exception as e:
-                print(
+                logger.error(
                     f"❌ Fallback-Provider {self.fallback_provider} nicht verfügbar: {e}"
                 )
                 text = ""
@@ -1235,4 +1237,4 @@ class UnifiedLLM:
                 try:
                     client.generate(model=self.model, keep_alive="0")
                 except Exception as e:
-                    print(f"❌ Modell-Entladen fehlgeschlagen: {e}")
+                    logger.warning(f"❌ Modell-Entladen fehlgeschlagen: {e}")

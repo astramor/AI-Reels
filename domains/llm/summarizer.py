@@ -2,10 +2,9 @@
 # -*- coding: utf-8 -*-
 
 import json
-import math
 import pathlib
 import re
-from typing import List, Tuple, Generator, Optional
+from typing import Generator, List, Optional, Tuple
 
 import srt
 from loguru import logger
@@ -21,11 +20,13 @@ from core.prompts import (
     OLLAMA_PROMPT_MERGE,
 )
 from core.llm_client import UnifiedLLM
-from core.time_utils import parse_time_to_seconds
 from domains.transcription.processor import (
     chunk_transcript_lines,
     detect_sermon_window,
     filter_sermon_items,
+)
+from domains.transcription.whisperx_runner import (
+    parse_sermon_boundary as _parse_sermon_boundary,
 )
 from domains.llm.errors import LLMApiError, LLMInvalidJsonError
 from domains.highlights.errors import (
@@ -34,19 +35,6 @@ from domains.highlights.errors import (
     NoValidHighlightsError,
 )
 from domains.highlights.models import HighlightPayload, HighlightItem
-
-
-_SERMON_TIME_RE = re.compile(r"\d+(?:\.\d+)?(?::\d+(?:\.\d+)?){0,2}")
-
-
-def _parse_sermon_boundary(value: str, label: str) -> float:
-    text = str(value).strip()
-    if not _SERMON_TIME_RE.fullmatch(text):
-        raise ValueError(f"Ungültige {label}: {value!r}")
-    parsed = parse_time_to_seconds(text)
-    if not math.isfinite(parsed) or parsed < 0:
-        raise ValueError(f"Ungültige {label}: {value!r}")
-    return parsed
 
 
 def _overlaps(a: HighlightItem, b: HighlightItem) -> bool:
@@ -87,9 +75,9 @@ def _select_balanced_candidates(candidates: List[dict], limit: int = 25) -> List
 
 class SermonSummarizer:
     """
-    Klasse zur Zusammenfassung von Videos und Extraktion von Highlights mittels LLMs.
-    Unterstützt Ollama, Gemini und OpenAI-kompatible Provider (OpenRouter, llama-server usw.).
-    Nutzt ein robustes Zwei-Stufen-Verfahren (Scouting & Curation).
+    Legacy compatibility summarizer (retained for existing unit tests).
+    Active single-video and batch production runs use ``domains/highlights/pipeline.py``
+    backed by ``srt_summarizer_local.py`` with structured Pydantic schemas.
     """
 
     def __init__(self, settings):

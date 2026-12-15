@@ -4,20 +4,24 @@ import json
 import math
 import os
 import re
-import shlex
-import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple, Dict, Any
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
 from loguru import logger
 
-# Import der zentralen Settings
+from core.commands import (
+    CancelledError,
+    CancelToken,
+    parse_ffmpeg_progress_line,
+    run_command,
+    run_command_streaming,
+)
 from core.config import settings
 from core.time_utils import seconds_to_hms_ms
-from core.commands import run_command
 
 # EBU R128 broadcast-style speech chain. Applied to both the music and
 # no-music branches so every rendered clip targets -14 LUFS.
@@ -51,31 +55,57 @@ class RenderJob:
     retries: int = 0
     max_retries: int = 2
     skip_existing: bool = False
+    staging_dir: Optional[Path] = None
+    cancel_token: Optional[CancelToken] = None
+    on_progress: Optional[Callable[[float], None]] = None
+    on_log: Optional[Callable[[str], None]] = None
+    settings_obj: Optional[Any] = None
 
 
-# Globaler Semaphore zur Steuerung der GPU-Last
+# Fallback-Semaphore für Einzelaufrufe von render_clip() ohne Batch-Kontext
 gpu_semaphore = threading.Semaphore(settings.max_parallel_renders)
 active_renders = 0
 render_lock = threading.Lock()
 
 
-def render_clip(job: RenderJob) -> Path:
+def render_clip(job: RenderJob, *, semaphore: Optional[threading.Semaphore] = None) -> Path:
     """
     Rendert einen einzelnen Clip atomar über eine temporäre .part.mp4-Datei.
-    Nutzt den globalen Semaphore zur Parallelitätsbegrenzung.
+    Unterstützt per-Job Settings, Live-Fortschritt und sofortigen Abbruch ohne Retry.
     """
     global active_renders
+    if job.cancel_token is not None:
+        job.cancel_token.raise_if_cancelled(f"before render {job.job_id}")
+
     if job.skip_existing and job.out_file.exists() and job.out_file.stat().st_size > 0:
         logger.info(f"⏭️ [Job {job.job_id}] Clip existiert bereits, überspringe: {job.out_file.name}")
         return job.out_file
 
-    renderer = FFmpegRenderer()
-    tmp_out = job.out_file.with_name(f".{job.out_file.name}.part.mp4")
+    active_settings = job.settings_obj if job.settings_obj is not None else settings
+    renderer = FFmpegRenderer(settings_obj=active_settings)
+    if job.staging_dir is not None:
+        staging_root = Path(job.staging_dir)
+        staging_root.mkdir(parents=True, exist_ok=True)
+        tmp_out = staging_root / f".{job.out_file.name}.part.mp4"
+    else:
+        tmp_out = job.out_file.with_name(f".{job.out_file.name}.part.mp4")
 
-    with gpu_semaphore:
+    sem = semaphore if semaphore is not None else gpu_semaphore
+    use_streaming = bool(
+        job.on_progress is not None
+        or job.on_log is not None
+        or job.cancel_token is not None
+    )
+
+    with sem:
+        if job.cancel_token is not None:
+            job.cancel_token.raise_if_cancelled(f"acquired slot {job.job_id}")
+
         with render_lock:
             active_renders += 1
-            logger.debug(f"GPU Job gestartet. Aktive Jobs: {active_renders}/{settings.max_parallel_renders}")
+            logger.debug(
+                f"GPU Job gestartet. Aktive Jobs: {active_renders}/{active_settings.max_parallel_renders}"
+            )
 
         start_time = time.time()
         logger.info(f"🚀 [Job {job.job_id}] Starte Rendering: {job.out_file.name}")
@@ -89,7 +119,10 @@ def render_clip(job: RenderJob) -> Path:
                 and job.input_video.exists()
             ):
                 measured = renderer.measure_clip_loudness(
-                    job.input_video, job.start_ts, job.duration
+                    job.input_video,
+                    job.start_ts,
+                    job.duration,
+                    cancel_token=job.cancel_token,
                 )
                 if measured:
                     render_kwargs["measured_loudness"] = measured
@@ -102,12 +135,28 @@ def render_clip(job: RenderJob) -> Path:
                 **render_kwargs
             )
 
+            def _exec(ffmpeg_cmd: List[str]) -> None:
+                if use_streaming:
+                    renderer.run_ffmpeg_streaming(
+                        ffmpeg_cmd,
+                        duration_sec=job.duration,
+                        on_progress=job.on_progress,
+                        on_log=job.on_log,
+                        cancel_token=job.cancel_token,
+                    )
+                else:
+                    renderer.run_ffmpeg(ffmpeg_cmd)
+
             try:
-                renderer.run_ffmpeg(cmd)
+                _exec(cmd)
+            except CancelledError:
+                raise
             except Exception as nvenc_err:
                 requested_codec = str(render_kwargs.get("video_codec", ""))
                 if "nvenc" not in requested_codec.lower():
                     raise
+                if job.cancel_token is not None:
+                    job.cancel_token.raise_if_cancelled(f"nvenc fallback {job.job_id}")
                 if tmp_out.exists():
                     try:
                         tmp_out.unlink()
@@ -126,9 +175,8 @@ def render_clip(job: RenderJob) -> Path:
                     out_file=tmp_out,
                     **render_kwargs
                 )
-                renderer.run_ffmpeg(cmd)
+                _exec(cmd)
 
-            # Validierung: Existiert die temporäre Datei und ist sie nicht leer?
             if not tmp_out.exists():
                 raise FFmpegError(f"Output-Datei wurde nicht erstellt: {job.out_file}")
             if tmp_out.stat().st_size == 0:
@@ -140,6 +188,14 @@ def render_clip(job: RenderJob) -> Path:
             logger.success(f"✅ [Job {job.job_id}] Fertig in {duration:.2f}s: {job.out_file.name}")
             return job.out_file
 
+        except CancelledError:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+            logger.warning(f"🛑 [Job {job.job_id}] Rendering abgebrochen.")
+            raise
         except Exception as e:
             if tmp_out.exists():
                 try:
@@ -154,18 +210,24 @@ def render_clip(job: RenderJob) -> Path:
                 logger.debug(f"GPU Job beendet. Verbleibende Jobs: {active_renders}")
 
 
-def render_with_retry(job: RenderJob) -> Path:
-    """Führt einen Render-Job mit optionalen Retries aus."""
+def render_with_retry(job: RenderJob, *, semaphore: Optional[threading.Semaphore] = None) -> Path:
+    """Führt einen Render-Job mit optionalen Retries aus (bricht bei Cancel sofort ab)."""
     attempts = 0
     max_attempts = job.max_retries + 1
-    
+
     while attempts < max_attempts:
+        if job.cancel_token is not None:
+            job.cancel_token.raise_if_cancelled(f"retry loop {job.job_id}")
         try:
-            return render_clip(job)
+            return render_clip(job, semaphore=semaphore)
+        except CancelledError:
+            raise
         except FFmpegError as e:
+            if job.cancel_token is not None and job.cancel_token.is_cancelled:
+                raise CancelledError(f"Job {job.job_id} cancelled during error recovery") from e
             attempts += 1
             if attempts < max_attempts:
-                wait_sec = 2 ** attempts # Exponential backoff
+                wait_sec = 2 ** attempts
                 logger.warning(f"⚠️ [Job {job.job_id}] Fehler beim {attempts}. Versuch. Retry in {wait_sec}s... ({e})")
                 time.sleep(wait_sec)
             else:
@@ -173,49 +235,68 @@ def render_with_retry(job: RenderJob) -> Path:
                 raise
 
 
-def run_batch_render(jobs: List[RenderJob], max_parallel: Optional[int] = None) -> List[Path]:
-    """
-    Orchestriert das parallele Rendering einer Liste von Jobs.
-    """
+def run_batch_render(
+    jobs: List[RenderJob],
+    max_parallel: Optional[int] = None,
+    *,
+    cancel_token: Optional[CancelToken] = None,
+) -> List[Path]:
+    """Orchestriert das parallele Rendering einer Liste von Jobs mit isoliertem Semaphore."""
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled("before batch render")
+
     if not jobs:
         logger.warning("Keine Render-Jobs übergeben.")
         return []
 
     parallel = max_parallel or settings.max_parallel_renders
-    # Update global semaphore if needed (though usually it should match settings)
-    global gpu_semaphore
-    if parallel != settings.max_parallel_renders:
-        gpu_semaphore = threading.Semaphore(parallel)
-    
+    batch_semaphore = threading.Semaphore(parallel)
+
     logger.info(f"📂 Starte Batch-Rendering für {len(jobs)} Clips (Parallelität: {parallel})")
-    
+
     results = []
+    cancelled_exc: Optional[CancelledError] = None
     with ThreadPoolExecutor(max_workers=parallel) as executor:
-        future_to_job = {executor.submit(render_with_retry, job): job for job in jobs}
-        
+        future_to_job = {}
+        for job in jobs:
+            if cancel_token is not None and job.cancel_token is None:
+                job.cancel_token = cancel_token
+            future = executor.submit(render_with_retry, job, semaphore=batch_semaphore)
+            future_to_job[future] = job
+
         for future in as_completed(future_to_job):
             job = future_to_job[future]
             try:
                 path = future.result()
                 results.append(path)
+            except CancelledError as exc:
+                cancelled_exc = exc
+                for pending in future_to_job:
+                    pending.cancel()
             except Exception as e:
                 logger.error(f"❌ Batch-Job {job.job_id} endgültig fehlgeschlagen: {e}")
-                # Wir sammeln die Fehler hier nicht, sondern lassen die Pipeline ggf. weiterlaufen
-                # außer es wird anders gewünscht.
-    
+
+    if cancelled_exc is not None:
+        raise cancelled_exc
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled("after batch render")
+
     logger.info(f"🏁 Batch-Rendering abgeschlossen. {len(results)}/{len(jobs)} erfolgreich.")
     return results
 
 
 class FFmpegRenderer:
-    @staticmethod
+    def __init__(self, settings_obj: Optional[Any] = None):
+        self.settings = settings_obj if settings_obj is not None else settings
+
     def build_audio_filter_chain(
+        self,
         measured_loudness: Optional[Dict[str, str]] = None,
         *,
         denoise: Optional[bool] = None,
     ) -> str:
         """Build EBU R128 speech filter chain; uses linear two-pass when measured stats are available."""
-        use_denoise = settings.audio_denoise if denoise is None else bool(denoise)
+        use_denoise = self.settings.audio_denoise if denoise is None else bool(denoise)
         prefix = (
             "highpass=f=80,"
             + ("afftdn=nf=-25," if use_denoise else "")
@@ -249,9 +330,10 @@ class FFmpegRenderer:
         duration: float,
         *,
         denoise: Optional[bool] = None,
+        cancel_token: Optional[CancelToken] = None,
     ) -> Optional[Dict[str, str]]:
         """Run FFmpeg loudnorm pass 1 (null output) with dual_mono=true matching pass 2."""
-        use_denoise = settings.audio_denoise if denoise is None else bool(denoise)
+        use_denoise = self.settings.audio_denoise if denoise is None else bool(denoise)
         measure_chain = (
             "highpass=f=80,"
             + ("afftdn=nf=-25," if use_denoise else "")
@@ -277,11 +359,18 @@ class FFmpegRenderer:
             "-",
         ]
         try:
-            res = run_command(cmd, check=False, capture_output=True, timeout=60.0)
+            if cancel_token is not None:
+                res = run_command_streaming(
+                    cmd, check=False, timeout=60.0, cancel_token=cancel_token
+                )
+            else:
+                res = run_command(cmd, check=False, capture_output=True, timeout=60.0)
             match = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr, flags=re.DOTALL)
             if not match:
                 return None
             return json.loads(match.group(0))
+        except CancelledError:
+            raise
         except Exception as exc:
             logger.debug(f"Two-pass loudnorm measurement skipped: {exc}")
             return None
@@ -483,14 +572,15 @@ class FFmpegRenderer:
         measured_loudness: Optional[Dict[str, str]] = None,
     ) -> List[str]:
 
-        # --- Settings aus der config.py beziehen ---
-        crf = settings.ffmpeg_crf
-        preset = settings.ffmpeg_preset
-        audio_bitrate = settings.ffmpeg_audio_bitrate
-        ducking_threshold = settings.ffmpeg_ducking_threshold
-        ducking_ratio = settings.ffmpeg_ducking_ratio
-        ducking_attack = settings.ffmpeg_ducking_attack
-        ducking_release = settings.ffmpeg_ducking_release
+        # --- Settings aus injizierter Settings-Instanz beziehen ---
+        active_settings = self.settings
+        crf = active_settings.ffmpeg_crf
+        preset = active_settings.ffmpeg_preset
+        audio_bitrate = active_settings.ffmpeg_audio_bitrate
+        ducking_threshold = active_settings.ffmpeg_ducking_threshold
+        ducking_ratio = active_settings.ffmpeg_ducking_ratio
+        ducking_attack = active_settings.ffmpeg_ducking_attack
+        ducking_release = active_settings.ffmpeg_ducking_release
 
         # HIER: -y hinzugefügt, um Überschreiben zu erzwingen
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info"]
@@ -525,11 +615,11 @@ class FFmpegRenderer:
             v_filters.append(f"ass='{ass_path}'")
         elif subtitles:
             default_style = (
-                f"Fontname=Arial,Fontsize={settings.subtitle_fontsize},"
+                f"Fontname=Arial,Fontsize={active_settings.subtitle_fontsize},"
                 "PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,"
                 "BorderStyle=1,Outline=1.2,Shadow=0,MarginV=70,Alignment=2,Bold=1"
             )
-            fs = (settings.subtitle_style or default_style).replace("'", r"\'")
+            fs = (active_settings.subtitle_style or default_style).replace("'", r"\'")
             sub_path = self.escape_filter_path(subtitles)
             v_filters.append(
                 f"subtitles='{sub_path}':charenc=UTF-8:force_style='{fs}'"
@@ -578,7 +668,7 @@ class FFmpegRenderer:
                 f"attack={ducking_attack}:release={ducking_release}:makeup=1.0[music_ducked];"
             )
 
-            limiter_db = getattr(settings, "audio_limiter_db", -1.5)
+            limiter_db = getattr(active_settings, "audio_limiter_db", -1.5)
             mix_chain = (
                 "[voice_norm][music_ducked]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[summed];"
                 f"[summed]alimiter=limit={limiter_db:.1f}dB:level=disabled:asc=1[a_pre_fade]"
@@ -646,10 +736,52 @@ class FFmpegRenderer:
         return cmd
 
     def run_ffmpeg(self, cmd: List[str]) -> None:
-        logger.info(f"Starte FFmpeg...")
+        logger.info("Starte FFmpeg...")
         try:
             run_command(cmd)
             logger.success("Rendering erfolgreich beendet.")
+        except Exception as e:
+            logger.error(f"FFmpeg failed: {e}")
+            raise RuntimeError(f"ffmpeg failed: {e}") from e
+
+    def run_ffmpeg_streaming(
+        self,
+        cmd: List[str],
+        *,
+        duration_sec: Optional[float] = None,
+        on_progress: Optional[Callable[[float], None]] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> None:
+        """Execute FFmpeg with ``-progress pipe:1`` streaming progress and cooperative cancel."""
+        stream_cmd = list(cmd)
+        if "-progress" not in stream_cmd and len(stream_cmd) >= 2:
+            stream_cmd = [stream_cmd[0], "-progress", "pipe:1", "-nostats", *stream_cmd[1:]]
+
+        last_pct = -1.0
+
+        def _handle_stdout(line: str) -> None:
+            nonlocal last_pct
+            if on_progress is None or not duration_sec:
+                return
+            pct = parse_ffmpeg_progress_line(line, duration_sec)
+            if pct is not None and (pct >= 100.0 or pct - last_pct >= 1.0):
+                last_pct = pct
+                on_progress(round(pct, 1))
+
+        logger.info("Starte FFmpeg (streaming)...")
+        try:
+            run_command_streaming(
+                stream_cmd,
+                on_stdout_line=_handle_stdout,
+                on_stderr_line=on_log,
+                cancel_token=cancel_token,
+            )
+            if on_progress is not None and last_pct < 100.0:
+                on_progress(100.0)
+            logger.success("Rendering erfolgreich beendet.")
+        except CancelledError:
+            raise
         except Exception as e:
             logger.error(f"FFmpeg failed: {e}")
             raise RuntimeError(f"ffmpeg failed: {e}") from e

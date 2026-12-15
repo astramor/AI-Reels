@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import json
 import math
-import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 from loguru import logger
 
 
@@ -87,6 +85,8 @@ class FaceTracker:
         end_s: float,
         sample_fps: float = 10.0,
         min_conf: float = 0.4,
+        cancel_token: Optional[Any] = None,
+        on_progress: Optional[Callable[[float], None]] = None,
     ) -> List[Tuple[float, float, float]]:
         """
         Berechnet Gesichtszentren mit der MediaPipe Tasks API (FaceDetector oder FaceLandmarker).
@@ -158,7 +158,10 @@ class FaceTracker:
 
             with task_ctx as task:
                 frame_idx = 0
+                span_dur = max(0.001, end_s - start_s)
                 while True:
+                    if cancel_token is not None:
+                        cancel_token.raise_if_cancelled("face_tracking")
                     if frame_idx % step != 0:
                         if not cap.grab():
                             break
@@ -236,6 +239,8 @@ class FaceTracker:
                         last_cx, last_cy = W / 2.0, H / 2.0
 
                     out.append((t_rel, last_cx, last_cy))
+                    if on_progress is not None:
+                        on_progress(min(100.0, (t_rel / span_dur) * 100.0))
                     frame_idx += 1
 
             return out if any_detected else []
@@ -243,7 +248,12 @@ class FaceTracker:
             cap.release()
 
     def compute_pose_head_centers(
-        self, video_path: Path, start_s: float, end_s: float, sample_fps: float = 12.0
+        self,
+        video_path: Path,
+        start_s: float,
+        end_s: float,
+        sample_fps: float = 12.0,
+        cancel_token: Optional[Any] = None,
     ) -> List[Tuple[float, float, float]]:
         pose_model = self._resolve_model_path(self.pose_model_path)
         if pose_model is None:
@@ -290,6 +300,8 @@ class FaceTracker:
             with vision.PoseLandmarker.create_from_options(options) as landmarker:
                 frame_idx = 0
                 while True:
+                    if cancel_token is not None:
+                        cancel_token.raise_if_cancelled("pose_tracking")
                     if frame_idx % step != 0:
                         if not cap.grab():
                             break
@@ -376,7 +388,8 @@ class FaceTracker:
         return (cx, cy)
 
     def apply_dead_zone(self, track: List[Tuple[float, float, float]], dead_zone_px: float) -> List[Tuple[float, float, float]]:
-        if not track: return []
+        if not track:
+            return []
         cx, cy = track[0][1], track[0][2]
         new_track = []
         for t, x, y in track:

@@ -16,6 +16,8 @@ class Highlight:
     end: Optional[float] = None
     label: str = ""
     finalized: bool = False
+    reel_id: Optional[str] = None
+    filename: Optional[str] = None
 
 class HighlightParser:
     """
@@ -60,6 +62,8 @@ class HighlightParser:
 
         hl: List[Highlight] = []
         for item in items:
+            reel_id = None
+            filename = None
             if isinstance(item, HighlightItem):
                 start = float(item.start)
                 end = float(item.end)
@@ -72,9 +76,22 @@ class HighlightParser:
                 end = parse_time_to_seconds(end_val) if end_val is not None else None
                 label = str(item.get("title", item.get("label", ""))).strip()
                 finalized = parse_finalized_flag(item.get("finalized"), default_finalized)
+                raw_reel_id = item.get("reel_id")
+                raw_filename = item.get("filename")
+                reel_id = str(raw_reel_id).strip() if raw_reel_id else None
+                filename = str(raw_filename).strip() if raw_filename else None
             else:
                 continue
-            hl.append(Highlight(start=start, end=end, label=label, finalized=finalized))
+            hl.append(
+                Highlight(
+                    start=start,
+                    end=end,
+                    label=label,
+                    finalized=finalized,
+                    reel_id=reel_id,
+                    filename=filename,
+                )
+            )
         ensure_no_finalized_overlap(hl)
         return hl
 

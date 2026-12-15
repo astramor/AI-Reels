@@ -207,3 +207,94 @@ def test_run_span_builder_no_llm_writes_standard_hashtags_to_reels_content(tmp_p
     reels_md = (tmp_path / "reels_content.md").read_text(encoding="utf-8")
     expected_line = " ".join(EXPECTED_TAGS)
     assert reels_md.count(expected_line) == 2  # Once in MONDAY, once in FRIDAY
+    assert "Am Sonntag feiern wir Gottesdienst im Christustreff Mering:" in reels_md
+    assert "Wallbergstraße 10-12, Mering" in reels_md
+    assert "Im Anschluss gibt es Kaffee im Foyer." in reels_md
+
+
+def test_get_next_sunday_info_parses_kigo_and_no_kigo_from_besuchen_md(tmp_path):
+    from datetime import datetime
+
+    besuchen = tmp_path / "besuchen.md"
+    besuchen.write_text(
+        """---
+termine:
+  - date: "12.04."
+    prediger: "Markus Krause"
+    thema: "Mut zur zweiten Reihe"
+    icon1: ""
+    icon2: ""
+  - date: "19.04."
+    prediger: "Markus Krause"
+    thema: "Die Blaupause"
+    icon1: "icon-[material-symbols--family-star-outline]"
+    icon2: ""
+---
+""",
+        encoding="utf-8",
+    )
+
+    no_kigo = spans_mod.get_next_sunday_info(besuchen, now=datetime(2026, 4, 10, 12, 0))
+    assert no_kigo["has_real_data"] is True
+    assert no_kigo["date"] == "Sonntag, 12.04., 10:00 Uhr"
+    assert no_kigo["thema"] == "Mut zur zweiten Reihe"
+    assert no_kigo["prediger"] == "Markus Krause"
+    assert no_kigo["has_kigo"] is False
+
+    with_kigo = spans_mod.get_next_sunday_info(besuchen, now=datetime(2026, 4, 15, 12, 0))
+    assert with_kigo["has_real_data"] is True
+    assert with_kigo["date"] == "Sonntag, 19.04., 10:00 Uhr"
+    assert with_kigo["has_kigo"] is True
+
+
+def test_ensure_friday_info_block_kigo_else_and_idempotency():
+    info_kigo = {
+        "date": "Sonntag, 19.04., 10:00 Uhr",
+        "location": "Wallbergstraße 10-12, Mering",
+        "thema": "Die Blaupause",
+        "prediger": "Markus Krause",
+        "has_kigo": True,
+    }
+    res_kigo = spans_mod.ensure_friday_info_block(
+        "Komm diesen Sonntag vorbei!\n\n#Hoffnung",
+        next_sunday_info=info_kigo,
+    )
+    assert (
+        "Komm diesen Sonntag vorbei!\n\n"
+        "Am Sonntag feiern wir Gottesdienst im Christustreff Mering:\n\n"
+        "Sonntag, 19.04., 10:00 Uhr\n"
+        "Wallbergstraße 10-12, Mering\n"
+        "Thema: Die Blaupause\n"
+        "Predigt: Markus Krause\n\n"
+        "Kindergottesdienst findet parallel statt, im Anschluss gibt es Kaffee im Foyer.\n\n"
+        "#ChristustreffMering #Mering #Gottesdienst #Gemeinschaft #Predigt #Alltag #Hoffnung"
+    ) == res_kigo
+    # Idempotency
+    assert spans_mod.ensure_friday_info_block(res_kigo, next_sunday_info=info_kigo) == res_kigo
+
+    info_no_kigo = {
+        "date": "Sonntag, 12.04., 10:00 Uhr",
+        "location": "Wallbergstraße 10-12, Mering",
+        "thema": "",
+        "prediger": "Friedrich Meyer",
+        "has_kigo": False,
+    }
+    res_no_kigo = spans_mod.ensure_friday_info_block(
+        "Wir freuen uns auf dich!",
+        next_sunday_info=info_no_kigo,
+    )
+    assert "Thema:" not in res_no_kigo
+    assert "Predigt: Friedrich Meyer" in res_no_kigo
+    assert "Im Anschluss gibt es Kaffee im Foyer." in res_no_kigo
+    assert "Kindergottesdienst findet parallel statt" not in res_no_kigo
+
+
+def test_friday_prompts_include_variation_templates():
+    for prompt in (
+        OLLAMA_PROMPT_CAPTION_FRIDAY,
+        GEMINI_PROMPT_CAPTION_FRIDAY,
+        BATCH_CONTENT_SYSTEM_PROMPT,
+    ):
+        assert "Diesen Sonntag greifen wir das auf" in prompt
+        assert "Familiengottesdienst" in prompt
+        assert "atme durch und richte den Blick neu aus" in prompt

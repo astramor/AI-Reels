@@ -153,7 +153,7 @@ class Settings(BaseSettings):
     llm_steps: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
     # --- WhisperX / Transcription ---
-    whisper_model: str = Field(default="large-v2", validation_alias="WHISPER_MODEL")
+    whisper_model: str = Field(default="large-v3", validation_alias="WHISPER_MODEL")
     whisper_language: Optional[str] = Field(default="de", validation_alias="WHISPER_LANGUAGE")
     
     # --- CUDA / Device ---
@@ -185,8 +185,8 @@ class Settings(BaseSettings):
     max_speakers: Optional[int] = Field(default=None, validation_alias="MAX_SPEAKERS")
 
     # --- Pfade ---
-    raw_dir: Path = Field(default="raw_videos", validation_alias="RAW_DIR")
-    out_dir: Path = Field(default="out_clips", validation_alias="OUT_DIR")
+    raw_dir: Path = Field(default=Path("raw_videos"), validation_alias="RAW_DIR")
+    out_dir: Path = Field(default=Path("output"), validation_alias="OUT_DIR")
 
     # --- FFmpeg & Video Encoding ---
     ffmpeg_crf: int = Field(default=20, validation_alias="FFMPEG_CRF", ge=0, le=51)
@@ -202,9 +202,9 @@ class Settings(BaseSettings):
     ffmpeg_ducking_release: float = Field(default=1200.0, validation_alias="FFMPEG_DUCKING_RELEASE", ge=0.0)
 
     # --- Allgemeine Pfad-Einstellungen ---
-    manifest_path: Path = Field(default="sermon_windows.yaml", validation_alias="MANIFEST_PATH")
+    manifest_path: Path = Field(default=Path("sermon_windows.yaml"), validation_alias="MANIFEST_PATH")
     input_dir: Optional[Path] = Field(default=None, validation_alias="INPUT_DIR")
-    out_root: Optional[Path] = Field(default=None, validation_alias="OUT_ROOT")
+    out_root: Path = Field(default=Path("output"), validation_alias="OUT_ROOT")
     music_dir: Optional[Path] = Field(default=None, validation_alias="MUSIC_DIR")
 
     # --- Batch / Workflow Flags ---
@@ -242,6 +242,10 @@ class Settings(BaseSettings):
             "#Predigt",
             "#Alltag",
         ]
+    )
+    church_location: str = Field(
+        default="Wallbergstraße 10-12, Mering",
+        validation_alias="CHURCH_LOCATION",
     )
     render: bool = Field(default=True, validation_alias="RENDER")
     confirm_spans: bool = Field(default=True, validation_alias="CONFIRM_SPANS")

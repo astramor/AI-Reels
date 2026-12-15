@@ -1,21 +1,50 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import subprocess
+import logging
+import os
 import shlex
 import shutil
-import sys
-import os
 import signal
+import subprocess
+import sys
 import threading
 import time
-from pathlib import Path
+import uuid
 from dataclasses import dataclass
-from typing import List, Optional, Union
-import logging
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Union
+
+from core.time_utils import parse_time_to_seconds
 
 # Standard Logger konfigurieren
 logger = logging.getLogger(__name__)
+
+
+class CancelledError(RuntimeError):
+    """Raised when an operation is cooperatively cancelled via CancelToken."""
+
+
+class CancelToken:
+    """Thread-safe cooperative cancellation token scoped to a pipeline run_id."""
+
+    def __init__(self, run_id: Optional[str] = None):
+        self.run_id: str = str(run_id or uuid.uuid4().hex[:12])
+        self._event = threading.Event()
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def cancel(self, *, terminate_processes: bool = True, timeout: float = 3.0) -> None:
+        self._event.set()
+        if terminate_processes:
+            ProcessRegistry.terminate_run(self.run_id, timeout=timeout)
+
+    def raise_if_cancelled(self, context: str = "") -> None:
+        if self._event.is_set():
+            detail = f" ({context})" if context else ""
+            raise CancelledError(f"Run '{self.run_id}' cancelled{detail}")
 
 
 @dataclass
@@ -80,33 +109,29 @@ class CommandError(Exception):
 
 
 class ProcessRegistry:
-    """Trackt aktive Subprozesse für sauberes Beenden."""
-    _processes = set()
+    """Trackt aktive Subprozesse (optional nach run_id) für sauberes Beenden."""
+
+    _processes: Dict[subprocess.Popen, Optional[str]] = {}
     _lock = threading.Lock()
 
     @classmethod
-    def register(cls, proc: subprocess.Popen):
+    def register(cls, proc: subprocess.Popen, run_id: Optional[str] = None):
         with cls._lock:
-            cls._processes.add(proc)
+            cls._processes[proc] = run_id
 
     @classmethod
     def unregister(cls, proc: subprocess.Popen):
         with cls._lock:
-            cls._processes.discard(proc)
+            cls._processes.pop(proc, None)
 
     @classmethod
-    def terminate_all(cls, timeout: float = 3.0):
-        with cls._lock:
-            procs = list(cls._processes)
-            cls._processes.clear()
-
+    def _terminate_procs(cls, procs: List[subprocess.Popen], timeout: float = 3.0) -> None:
         if not procs:
             return
 
         logger.warning(f"Terminating {len(procs)} registered processes...")
         for proc in procs:
             try:
-                # Versuche die ganze Prozessgruppe zu beenden
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             except Exception:
                 try:
@@ -135,6 +160,22 @@ class ProcessRegistry:
                     pass
             except Exception:
                 pass
+
+    @classmethod
+    def terminate_run(cls, run_id: str, timeout: float = 3.0) -> None:
+        """Terminate only subprocesses registered under ``run_id``."""
+        with cls._lock:
+            procs = [p for p, rid in cls._processes.items() if rid == run_id]
+            for p in procs:
+                cls._processes.pop(p, None)
+        cls._terminate_procs(procs, timeout=timeout)
+
+    @classmethod
+    def terminate_all(cls, timeout: float = 3.0):
+        with cls._lock:
+            procs = list(cls._processes.keys())
+            cls._processes.clear()
+        cls._terminate_procs(procs, timeout=timeout)
 
 
 def resolve_venv_binary(binary_name: str) -> str:
@@ -257,3 +298,143 @@ def run_command(
         # Für andere Fehler (z.B. Datei nicht gefunden)
         logger.error(f"Failed to execute command '{cmd_str}': {e}")
         raise
+
+
+def parse_ffmpeg_progress_line(line: str, total_duration_sec: float) -> Optional[float]:
+    """Parse one FFmpeg ``-progress pipe:1`` line into a percentage [0.0, 100.0]."""
+    if not line or total_duration_sec <= 0:
+        return None
+    stripped = line.strip()
+    if "=" not in stripped:
+        return None
+    key, value = stripped.split("=", 1)
+    key = key.strip()
+    value = value.strip()
+
+    if key == "progress" and value == "end":
+        return 100.0
+    if key in ("out_time_us", "out_time_ms"):
+        try:
+            sec = float(value) / 1_000_000.0
+        except ValueError:
+            return None
+        return max(0.0, min(100.0, (sec / float(total_duration_sec)) * 100.0))
+    if key == "out_time":
+        if value.upper() == "N/A":
+            return None
+        sec = parse_time_to_seconds(value)
+        return max(0.0, min(100.0, (sec / float(total_duration_sec)) * 100.0))
+    return None
+
+
+def _drain_stream(
+    stream,
+    collected: List[str],
+    callback: Optional[Callable[[str], None]],
+) -> None:
+    if stream is None:
+        return
+    try:
+        for raw_line in iter(stream.readline, ""):
+            collected.append(raw_line)
+            if callback is not None:
+                try:
+                    callback(raw_line.rstrip("\r\n"))
+                except Exception as exc:
+                    logger.debug(f"Stream callback error ignored: {exc}")
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def run_command_streaming(
+    command: List[str],
+    *,
+    cwd: Optional[Union[str, os.PathLike]] = None,
+    env: Optional[dict] = None,
+    check: bool = True,
+    timeout: Optional[float] = None,
+    on_stdout_line: Optional[Callable[[str], None]] = None,
+    on_stderr_line: Optional[Callable[[str], None]] = None,
+    cancel_token: Optional[CancelToken] = None,
+) -> CommandResult:
+    """Execute a subprocess while streaming stdout/stderr lines live and honoring CancelToken."""
+    if cancel_token is not None:
+        cancel_token.raise_if_cancelled("before command start")
+
+    str_cmd = [str(c) for c in command]
+    cmd_str = " ".join(shlex.quote(c) for c in redact_command(str_cmd))
+    logger.debug(f"Executing streaming command: {cmd_str}")
+
+    full_env = _get_cuda_env(env)
+    proc = subprocess.Popen(
+        str_cmd,
+        cwd=cwd,
+        env=full_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        start_new_session=True,
+    )
+    run_id = cancel_token.run_id if cancel_token is not None else None
+    ProcessRegistry.register(proc, run_id=run_id)
+
+    stdout_chunks: List[str] = []
+    stderr_chunks: List[str] = []
+    t_out = threading.Thread(
+        target=_drain_stream,
+        args=(proc.stdout, stdout_chunks, on_stdout_line),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain_stream,
+        args=(proc.stderr, stderr_chunks, on_stderr_line),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+    timed_out = False
+    cancelled = False
+
+    try:
+        while proc.poll() is None:
+            if cancel_token is not None and cancel_token.is_cancelled:
+                cancelled = True
+                ProcessRegistry._terminate_procs([proc], timeout=2.0)
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                timed_out = True
+                ProcessRegistry._terminate_procs([proc], timeout=1.0)
+                break
+            time.sleep(0.05)
+    finally:
+        ProcessRegistry.unregister(proc)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+
+    if cancelled or (cancel_token is not None and cancel_token.is_cancelled):
+        raise CancelledError(f"Command cancelled: {cmd_str}")
+
+    if timed_out:
+        timeout_result = CommandResult(
+            command=str_cmd,
+            returncode=-1,
+            stdout="".join(stdout_chunks),
+            stderr=f"Command timed out after {timeout}s",
+        )
+        raise CommandError(timeout_result)
+
+    result = CommandResult(
+        command=str_cmd,
+        returncode=proc.returncode if proc.returncode is not None else -1,
+        stdout="".join(stdout_chunks),
+        stderr="".join(stderr_chunks),
+    )
+    if check and not result.success:
+        raise CommandError(result)
+    return result

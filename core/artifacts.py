@@ -1,15 +1,31 @@
+import hashlib
 import html
 import json
-import logging
 import os
 import re
+import shutil
 import tempfile
-from pathlib import Path
-from typing import Dict, Any, List, Optional, Union
+import unicodedata
 from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Union
+
+from loguru import logger
+
 from core.time_utils import parse_time_to_seconds
 
-logger = logging.getLogger(__name__)
+_UMLAUT_TRANS = str.maketrans(
+    {
+        "ä": "ae",
+        "ö": "oe",
+        "ü": "ue",
+        "ß": "ss",
+        "Ä": "Ae",
+        "Ö": "Oe",
+        "Ü": "Ue",
+    }
+)
+
 
 class ArtifactError(Exception):
     """Exception raised for errors in artifact management."""
@@ -19,6 +35,32 @@ class ArtifactError(Exception):
 def sanitize_filename(name: str) -> str:
     """Removes or replaces invalid characters for filenames."""
     return re.sub(r'[^\w\-_\.]', '_', name)
+
+
+def slugify_identifier(name: str, max_len: int = 48) -> str:
+    """Build a bounded, ASCII-safe, collision-resistant slug for folders and filenames."""
+    raw = str(name or "").strip()
+    transliterated = raw.translate(_UMLAUT_TRANS)
+    normalized = unicodedata.normalize("NFKD", transliterated)
+    ascii_only = normalized.encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", ascii_only)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_-.")
+    if not cleaned:
+        cleaned = "item"
+    if len(cleaned) <= max_len:
+        return cleaned
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:6]
+    head_len = max(1, max_len - 7)
+    head = cleaned[:head_len].rstrip("_-.")
+    if not head:
+        head = "item"
+    return f"{head}_{digest}"
+
+
+def build_reel_filename(reel_index: int, title: str, max_title_len: int = 36) -> str:
+    """Return the canonical deliverable MP4 filename for a validated reel."""
+    title_slug = slugify_identifier(title, max_len=max_title_len)
+    return f"reel_{int(reel_index):02d}_{title_slug}.mp4"
 
 
 def save_json(path: Path, data: Union[Dict[str, Any], list], overwrite: bool = True) -> Path:
@@ -145,16 +187,216 @@ class ArtifactManager:
         logger.info(msg)
 
 
+class RunWorkspace:
+    """Canonical per-video workspace splitting publish-ready deliverables from working files.
+
+    Layout under ``<out_root>/<video_slug>[__<run_tag>]/``:
+    - ``deliverables/``: Only final ``reel_XX_*.mp4`` files and consolidated ``reels_content.md``.
+    - ``work/``: All intermediate artifacts, checkpoints, logs, render staging, and QA preview.
+    """
+
+    def __init__(
+        self,
+        out_root: Path,
+        video_path: Path,
+        *,
+        force_rebuild: bool = False,
+        run_tag: Optional[str] = None,
+    ):
+        self.out_root = Path(out_root)
+        self.video_path = Path(video_path)
+        self.force_rebuild = force_rebuild
+        self.video_slug = slugify_identifier(self.video_path.stem, max_len=48)
+        self.stem = self.video_slug
+        self.run_tag = slugify_identifier(run_tag, max_len=24) if run_tag else None
+        self.run_name = f"{self.video_slug}__{self.run_tag}" if self.run_tag else self.video_slug
+
+        self.root_dir = self.out_root / self.run_name
+        self.deliverables_dir = self.root_dir / "deliverables"
+        self.work_dir = self.root_dir / "work"
+
+        self.precut_dir = self.work_dir / "00_precut"
+        self.transcription_dir = self.work_dir / "01_transcription"
+        self.editorial_dir = self.work_dir / "02_editorial"
+        self.render_dir = self.work_dir / "03_render"
+        self.review_dir = self.work_dir / "review"
+        self.logs_dir = self.work_dir / "logs"
+
+        self.manifest_path = self.work_dir / "manifest.json"
+        self.pipeline_log_path = self.logs_dir / "pipeline.log"
+
+        self.captions_md_path = self.deliverables_dir / "reels_content.md"
+        self.preview_html_path = self.review_dir / "preview.html"
+        self.spans_json_path = self.editorial_dir / "reel_spans.json"
+        self.spans_md_path = self.editorial_dir / "highlight_spans.md"
+        self.highlights_json_path = self.editorial_dir / "highlights.json"
+        self.render_plan_path = self.render_dir / "render_plan.json"
+
+        self.ensure_directories()
+
+    def ensure_directories(self) -> None:
+        for directory in (
+            self.deliverables_dir,
+            self.transcription_dir,
+            self.editorial_dir,
+            self.render_dir,
+            self.review_dir,
+            self.logs_dir,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def compute_stage_hash(payload: Dict[str, Any]) -> str:
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+    def source_fingerprint(self) -> Dict[str, Any]:
+        fp: Dict[str, Any] = {"name": self.video_path.name}
+        try:
+            st = self.video_path.stat()
+            fp["size"] = st.st_size
+            fp["mtime_ns"] = st.st_mtime_ns
+        except OSError:
+            pass
+        return fp
+
+    def load_manifest(self) -> Dict[str, Any]:
+        if not self.manifest_path.exists():
+            return {}
+        try:
+            data = load_json(self.manifest_path)
+            return data if isinstance(data, dict) else {}
+        except ArtifactError:
+            return {}
+
+    def update_manifest(self, updates: Dict[str, Any]) -> Path:
+        manifest = self.load_manifest()
+        manifest.setdefault("video_slug", self.video_slug)
+        manifest.setdefault("run_name", self.run_name)
+        manifest["source_fingerprint"] = self.source_fingerprint()
+        manifest["updated_at"] = datetime.now().isoformat()
+        for key, value in updates.items():
+            if key == "stages" and isinstance(value, dict):
+                stages = manifest.setdefault("stages", {})
+                if isinstance(stages, dict):
+                    stages.update(value)
+                else:
+                    manifest["stages"] = dict(value)
+            else:
+                manifest[key] = value
+        return save_json(self.manifest_path, manifest)
+
+    def is_stage_fresh(
+        self,
+        stage: str,
+        stage_hash: str,
+        required_paths: Sequence[Path],
+    ) -> bool:
+        if self.force_rebuild:
+            return False
+        if not required_paths:
+            return False
+        for req in required_paths:
+            path = Path(req)
+            if not path.exists() or path.stat().st_size == 0:
+                return False
+        manifest = self.load_manifest()
+        if manifest.get("source_fingerprint") != self.source_fingerprint():
+            return False
+        stage_info = (manifest.get("stages") or {}).get(stage)
+        if not isinstance(stage_info, dict):
+            return False
+        return stage_info.get("config_hash") == stage_hash
+
+    def mark_stage_complete(
+        self,
+        stage: str,
+        stage_hash: str,
+        outputs: Optional[Dict[str, Any]] = None,
+    ) -> Path:
+        return self.update_manifest(
+            {
+                "stages": {
+                    stage: {
+                        "config_hash": stage_hash,
+                        "completed_at": datetime.now().isoformat(),
+                        "outputs": outputs or {},
+                    }
+                }
+            }
+        )
+
+    def sync_social_copy(self, source_md: Path) -> Path:
+        src = Path(source_md)
+        if not src.exists():
+            raise ArtifactError(f"Social copy source not found: {src}")
+        self.deliverables_dir.mkdir(parents=True, exist_ok=True)
+        if src.resolve() != self.captions_md_path.resolve():
+            content = src.read_text(encoding="utf-8")
+            save_text(self.captions_md_path, content, overwrite=True)
+        return self.captions_md_path
+
+    def prune_stale_deliverables(self, expected_filenames: Sequence[str]) -> List[Path]:
+        """Remove orphaned MP4 or stray .part.mp4 files from deliverables/."""
+        keep = {str(name) for name in expected_filenames if name}
+        removed: List[Path] = []
+        if not self.deliverables_dir.exists():
+            return removed
+        for candidate in sorted(self.deliverables_dir.iterdir()):
+            if not candidate.is_file():
+                continue
+            if candidate.suffix.lower() == ".mp4" and candidate.name not in keep:
+                try:
+                    candidate.unlink()
+                    removed.append(candidate)
+                except OSError as exc:
+                    logger.warning(f"Konnte veraltetes Deliverable nicht entfernen ({candidate.name}): {exc}")
+        return removed
+
+    def link_or_copy_transcription_from(self, base_workspace: "RunWorkspace") -> List[Path]:
+        """Reuse transcription artifacts from a base workspace (e.g. when using --run-tag)."""
+        reused: List[Path] = []
+        if not base_workspace.transcription_dir.exists():
+            return reused
+        self.transcription_dir.mkdir(parents=True, exist_ok=True)
+        for src in sorted(base_workspace.transcription_dir.iterdir()):
+            if not src.is_file():
+                continue
+            dst = self.transcription_dir / src.name
+            if dst.exists() or dst.resolve() == src.resolve():
+                continue
+            shutil.copy2(src, dst)
+            reused.append(dst)
+        return reused
+
+    def log_step(
+        self,
+        step_name: str,
+        status: str,
+        duration_sec: Optional[float] = None,
+        details: str = "",
+    ) -> None:
+        msg = f"STEP [{step_name}] | STATUS: {status}"
+        if duration_sec is not None:
+            msg += f" | DURATION: {duration_sec:.2f}s"
+        if details:
+            msg += f" | DETAILS: {details}"
+        append_log(self.pipeline_log_path, msg)
+        logger.info(msg)
+
+
 def generate_review_preview_html(
     spans: List[Dict[str, Any]],
     out_html: Path,
     title: str = "Reel Review Preview",
+    deliverables_rel_prefix: str = "../../deliverables",
 ) -> Path:
     """Generate a self-contained interactive HTML review dashboard for human-in-the-loop QA.
 
     Supports live editing of clip titles, start/end timestamps, and Monday/Friday
-    captions, toggling individual clips, and one-click client-side export of
-    ``reel_spans.json`` and ``reels_content.md`` (works offline via ``file://``).
+    captions, toggling individual clips, local 9:16 video playback when deliverable
+    filenames are present, and one-click client-side export of ``reel_spans.json``
+    and ``reels_content.md`` (works offline via ``file://``).
     """
     cards: List[str] = []
     initial_payload: List[Dict[str, Any]] = []
@@ -163,6 +405,8 @@ def generate_review_preview_html(
         clip_title = html.escape(raw_title)
         start_raw = str(span.get("start", "00:00:00"))
         end_raw = str(span.get("end", "00:00:00"))
+        reel_id = str(span.get("reel_id") or f"reel_{idx:02d}")
+        filename = str(span.get("filename") or "").strip()
         dur_sec = max(
             0.0, parse_time_to_seconds(end_raw) - parse_time_to_seconds(start_raw)
         )
@@ -177,26 +421,41 @@ def generate_review_preview_html(
         f_head = html.escape(f_head_raw)
         f_body = html.escape(f_body_raw)
 
-        initial_payload.append(
-            {
-                "enabled": True,
-                "start": start_raw,
-                "end": end_raw,
-                "title": raw_title,
-                "monday": {"headline": m_head_raw, "body": m_body_raw},
-                "friday": {"headline": f_head_raw, "body": f_body_raw},
-                "finalized": bool(span.get("finalized", True)),
-            }
-        )
+        entry_payload: Dict[str, Any] = {
+            "enabled": True,
+            "reel_id": reel_id,
+            "start": start_raw,
+            "end": end_raw,
+            "title": raw_title,
+            "monday": {"headline": m_head_raw, "body": m_body_raw},
+            "friday": {"headline": f_head_raw, "body": f_body_raw},
+            "finalized": bool(span.get("finalized", True)),
+        }
+        if filename:
+            entry_payload["filename"] = filename
+        initial_payload.append(entry_payload)
+
+        if filename:
+            video_src = html.escape(f"{deliverables_rel_prefix.rstrip('/')}/{filename}")
+            media_block = (
+                f'<div class="video-wrap">'
+                f'<video class="reel-video" controls preload="metadata" src="{video_src}"></video>'
+                f'<div class="file-tag">{html.escape(filename)}</div>'
+                f"</div>"
+            )
+        else:
+            media_block = (
+                '<div class="mockup" aria-label="9:16 Safe-Zone Vorschau">'
+                f'<div class="safe-title" data-preview-title>{clip_title}</div>'
+                '<div class="safe-icons">♥<br/>💬<br/>↗</div>'
+                '<div class="safe-sub">KARAOKE SUBTITLE ZONE</div>'
+                "</div>"
+            )
 
         cards.append(
             f"""
             <article class="card" data-index="{idx - 1}">
-              <div class="mockup" aria-label="9:16 Safe-Zone Vorschau">
-                <div class="safe-title" data-preview-title>{clip_title}</div>
-                <div class="safe-icons">♥<br/>💬<br/>↗</div>
-                <div class="safe-sub">KARAOKE SUBTITLE ZONE</div>
-              </div>
+              {media_block}
               <div class="meta">
                 <div class="card-header">
                   <h2>Reel {idx}: <span data-heading-title>{clip_title}</span></h2>
@@ -245,6 +504,9 @@ def generate_review_preview_html(
     .card-header {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; }}
     .card-header h2 {{ margin: 0; font-size: 18px; }}
     .toggle {{ font-size: 13px; color: #cbd5e1; display: flex; align-items: center; gap: 6px; cursor: pointer; }}
+    .video-wrap {{ width: 200px; flex-shrink: 0; display: flex; flex-direction: column; gap: 6px; }}
+    .reel-video {{ width: 200px; height: 356px; border-radius: 10px; background: #020617; border: 1px solid #475569; object-fit: contain; }}
+    .file-tag {{ font-size: 11px; color: #94a3b8; font-family: monospace; word-break: break-all; }}
     .mockup {{ width: 180px; height: 320px; background: linear-gradient(180deg, #334155, #0f172a); border-radius: 10px; position: relative; flex-shrink: 0; border: 1px solid #475569; overflow: hidden; }}
     .safe-title {{ position: absolute; top: 30px; left: 14px; right: 14px; text-align: center; font-weight: 700; font-size: 12px; color: #fff; background: rgba(0,0,0,0.55); padding: 5px 6px; border-radius: 6px; }}
     .safe-icons {{ position: absolute; right: 6px; bottom: 86px; text-align: center; font-size: 12px; color: rgba(255,255,255,0.55); line-height: 1.6; }}
@@ -295,6 +557,7 @@ def generate_review_preview_html(
         return buildExportSpans()
           .map((item, i) => [
             `### Reel ${{i + 1}}: ${{item.title}}`,
+            item.filename ? `**Video:** \\`${{item.filename}}\\`` : "",
             `**Clip:** ${{item.start}} - ${{item.end}}`,
             "",
             "#### 🗓️ MONDAY",
@@ -308,7 +571,7 @@ def generate_review_preview_html(
             item.friday.body,
             "",
             "---",
-          ].join("\\n"))
+          ].filter((line, idx) => !(idx === 1 && line === "")).join("\\n"))
           .join("\\n\\n");
       }}
 
@@ -338,7 +601,8 @@ def generate_review_preview_html(
           }} else {{
             state[idx][field] = target.value;
             if (field === "title") {{
-              card.querySelector("[data-preview-title]").textContent = target.value;
+              const previewTitle = card.querySelector("[data-preview-title]");
+              if (previewTitle) previewTitle.textContent = target.value;
               card.querySelector("[data-heading-title]").textContent = target.value;
             }}
             if (field === "start" || field === "end") {{

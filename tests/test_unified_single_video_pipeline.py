@@ -71,16 +71,27 @@ def test_run_smart_pipeline_uses_unified_spans_and_mirrors_captions_and_correcte
     out_dir = tmp_path / "out_clips"
     seen_json_paths = []
 
-    def fake_generate_reel_spans(*, srt_input, work_dir, settings_obj, transcription_json, force_rebuild):
+    def fake_generate_reel_spans(
+        *,
+        srt_input,
+        work_dir,
+        settings_obj,
+        transcription_json,
+        force_rebuild,
+        captions_out=None,
+        preview_out=None,
+    ):
         work_dir.mkdir(parents=True, exist_ok=True)
         spans_json = work_dir / "reel_spans.json"
         spans_json.write_text(
             json.dumps([{"start": 0.0, "end": 22.0, "title": "Einheitlich!", "finalized": True}]),
             encoding="utf-8",
         )
-        captions_md = work_dir / "reels_content.md"
+        captions_md = Path(captions_out) if captions_out else (work_dir / "reels_content.md")
+        captions_md.parent.mkdir(parents=True, exist_ok=True)
         captions_md.write_text("### Reel 1: Einheitlich!\n", encoding="utf-8")
-        preview_html = work_dir / "preview.html"
+        preview_html = Path(preview_out) if preview_out else (work_dir / "preview.html")
+        preview_html.parent.mkdir(parents=True, exist_ok=True)
         preview_html.write_text("<html>preview</html>", encoding="utf-8")
         corrected_json = work_dir / "transcription_corrected.json"
         corrected_json.write_text('{"segments": []}', encoding="utf-8")
@@ -111,8 +122,9 @@ def test_run_smart_pipeline_uses_unified_spans_and_mirrors_captions_and_correcte
         out_dir=out_dir,
     )
 
-    assert (out_dir / "reels_content.md").exists()
-    assert (out_dir / "preview.html").exists()
+    assert (out_dir / "sermon" / "deliverables" / "reels_content.md").exists()
+    assert (out_dir / "sermon" / "work" / "review" / "preview.html").exists()
+    assert not (out_dir / "sermon" / "deliverables" / "preview.html").exists()
     assert seen_json_paths and seen_json_paths[0].name == "transcription_corrected.json"
 
 

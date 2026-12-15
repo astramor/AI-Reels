@@ -124,19 +124,27 @@ def test_explicit_provider_failure_with_same_fallback_still_raises():
         llm.chat("system", "user")
 
 
-def test_cloud_fallback_is_logged(capsys):
-    llm = FailingPrimaryLLM(
-        {
-            "llm_provider": "openai",
-            "openai_api_key": "fake-key",
-            "llm_fallback_provider": "gemini",
-            "gemini_api_key": "fake-key",
-            "gemini_model": "gemini-2.0-flash",
-        }
-    )
-    result = llm.chat("system", "user")
+def test_cloud_fallback_is_logged():
+    from loguru import logger
+
+    messages = []
+    sink_id = logger.add(lambda msg: messages.append(str(msg)), level="WARNING")
+    try:
+        llm = FailingPrimaryLLM(
+            {
+                "llm_provider": "openai",
+                "openai_api_key": "fake-key",
+                "llm_fallback_provider": "gemini",
+                "gemini_api_key": "fake-key",
+                "gemini_model": "gemini-2.0-flash",
+            }
+        )
+        result = llm.chat("system", "user")
+    finally:
+        logger.remove(sink_id)
+
     assert result == "fallback response"
-    assert "Switching to cloud fallback provider: gemini" in capsys.readouterr().out
+    assert any("Switching to cloud fallback provider: gemini" in m for m in messages)
 
 
 def test_explicit_model_failure_does_not_silently_fall_back():

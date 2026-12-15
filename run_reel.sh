@@ -15,7 +15,7 @@ VIDEO_NAME=$(basename "$FILE")
 BASENAME="${VIDEO_NAME%.*}"
 SRT_PATH="${VIDEO_DIR}/${BASENAME}.srt"
 JSON_PATH="${VIDEO_DIR}/${BASENAME}.json"
-OUT_DIR="out_clips"
+OUT_DIR="output"
 
 if [ -f ".venv/bin/python" ]; then
     PYTHON_CMD=".venv/bin/python"
@@ -42,5 +42,5 @@ echo "========================================"
     "$@"
 
 echo "========================================"
-echo "🏁 Fertig! Die Clips liegen in: $OUT_DIR"
+echo "🏁 Fertig! Deliverables & Work liegen in: $OUT_DIR"
 echo "========================================"
