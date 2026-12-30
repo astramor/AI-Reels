@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 
 from loguru import logger
 
+from domains.llm.errors import LLMProviderError
+
 try:
     from ollama import Client as OllamaClient
 except ImportError:
@@ -1015,9 +1017,10 @@ class UnifiedLLM:
                 return clean_thinking(res.text)
             except Exception as e:
                 err_kind = _classify_provider_error(e)
-                self.last_error = f"{provider}/{model} ({err_kind}): {e}"
+                err = LLMProviderError(provider, model, err_kind, str(e))
+                self.last_error = str(err)
                 logger.error(f"❌ Gemini Error [{err_kind}]: {e}")
-                return ""
+                raise err from e
         elif provider in ("openrouter", "openai", "llama-server"):
             try:
                 kwargs: Dict[str, Any] = {
@@ -1104,15 +1107,17 @@ class UnifiedLLM:
                             except Exception as final_e:
                                 retry_e = final_e
                         err_kind = _classify_provider_error(retry_e)
-                        self.last_error = f"{provider}/{model} ({err_kind}): {retry_e}"
+                        err = LLMProviderError(provider, model, err_kind, str(retry_e))
+                        self.last_error = str(err)
                         logger.error(
                             f"❌ {provider} Error [{err_kind}] after compatibility retry: {retry_e}"
                         )
-                        return ""
+                        raise err from retry_e
                 err_kind = _classify_provider_error(e)
-                self.last_error = f"{provider}/{model} ({err_kind}): {e}"
+                err = LLMProviderError(provider, model, err_kind, str(e))
+                self.last_error = str(err)
                 logger.error(f"❌ {provider} Error [{err_kind}]: {e}")
-                return ""
+                raise err from e
         else:
             try:
                 num_ctx = int(self.config.get("ollama_num_ctx", 16384))
@@ -1145,9 +1150,10 @@ class UnifiedLLM:
                 return clean_thinking(resp["message"]["content"])
             except Exception as e:
                 err_kind = _classify_provider_error(e)
-                self.last_error = f"{provider}/{model} ({err_kind}): {e}"
+                err = LLMProviderError(provider, model, err_kind, str(e))
+                self.last_error = str(err)
                 logger.error(f"❌ Ollama Error [{err_kind}]: {e}")
-                return ""
+                raise err from e
 
     def chat(
         self,
@@ -1164,11 +1170,13 @@ class UnifiedLLM:
             extra_kwargs["thinking_budget"] = thinking_budget
         if thinking_level is not None:
             extra_kwargs["thinking_level"] = thinking_level
+        primary_error: Optional[Exception] = None
         try:
             text = self._chat_with_provider(
                 primary, sys_p, user_p, temp=temp, max_tokens=max_tokens, **extra_kwargs
             )
         except Exception as e:
+            primary_error = e
             logger.error(f"❌ Provider {primary} nicht verfügbar: {e}")
             text = ""
 
@@ -1176,7 +1184,7 @@ class UnifiedLLM:
             raise RuntimeError(
                 f"Provider/model explicitly selected ({primary} / {self.model}); "
                 "fallback disabled."
-            )
+            ) from primary_error
 
         if not text and self._can_use_fallback(primary):
             if self.fallback_provider in ("openrouter", "openai", "gemini"):
@@ -1196,7 +1204,9 @@ class UnifiedLLM:
                 logger.error(
                     f"❌ Fallback-Provider {self.fallback_provider} nicht verfügbar: {e}"
                 )
-                text = ""
+                raise
+        if not text and primary_error is not None:
+            raise primary_error
         return text
 
     def chat_json(
@@ -1219,9 +1229,11 @@ class UnifiedLLM:
             call_kwargs["thinking_budget"] = thinking_budget
         if thinking_level is not None:
             call_kwargs["thinking_level"] = thinking_level
+        primary_error: Optional[Exception] = None
         try:
             text = self._chat_with_provider(primary, sys_p, user_p, **call_kwargs)
         except Exception as e:
+            primary_error = e
             logger.error(f"❌ Provider {primary} nicht verfügbar: {e}")
             text = ""
 
@@ -1229,7 +1241,7 @@ class UnifiedLLM:
             raise RuntimeError(
                 f"Provider/model explicitly selected ({primary} / {self.model}); "
                 "fallback disabled."
-            )
+            ) from primary_error
 
         if not text and self._can_use_fallback(primary):
             if self.fallback_provider in ("openrouter", "openai", "gemini"):
@@ -1247,7 +1259,9 @@ class UnifiedLLM:
                 logger.error(
                     f"❌ Fallback-Provider {self.fallback_provider} nicht verfügbar: {e}"
                 )
-                text = ""
+                raise
+        if not text and primary_error is not None:
+            raise primary_error
         cleaned = clean_json_text(text)
         if not cleaned:
             return None

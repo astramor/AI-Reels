@@ -334,14 +334,16 @@ def test_openrouter_retries_once_without_response_format(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "error",
+    "error,expected_kind",
     [
-        "401 authentication failed",
-        "402 billing error",
-        "unrelated provider error",
+        ("401 authentication failed", "auth"),
+        ("402 billing error", "billing"),
+        ("unrelated provider error", "error"),
     ],
 )
-def test_openrouter_non_unsupported_errors_do_not_retry(monkeypatch, error):
+def test_openrouter_non_unsupported_errors_do_not_retry(monkeypatch, error, expected_kind):
+    from domains.llm.errors import LLMProviderError
+
     monkeypatch.setattr(llm_client, "OpenAI", make_error_client(RuntimeError(error)))
     llm = UnifiedLLM(
         {
@@ -352,8 +354,10 @@ def test_openrouter_non_unsupported_errors_do_not_retry(monkeypatch, error):
         }
     )
 
-    raw = llm.chat_json("system", "user")
-    assert raw is None
+    with pytest.raises(LLMProviderError) as exc_info:
+        llm.chat_json("system", "user")
+    assert exc_info.value.kind == expected_kind
+    assert exc_info.value.provider == "openrouter"
     client = llm._clients["openrouter"]
     assert len(client.calls) == 1
 
@@ -552,7 +556,8 @@ def test_local_to_cloud_fallback_blocked_by_default():
             "gemini_api_key": "fake-key",
         }
     )
-    assert llm.chat("system", "user") == ""
+    with pytest.raises(RuntimeError, match="primary provider failed"):
+        llm.chat("system", "user")
 
 
 def test_local_to_cloud_fallback_allowed_with_opt_in():
@@ -594,4 +599,28 @@ def test_openai_loopback_to_cloud_fallback_blocked_by_default():
             "gemini_api_key": "fake-key",
         }
     )
-    assert llm.chat("system", "user") == ""
+    with pytest.raises(RuntimeError, match="primary provider failed"):
+        llm.chat("system", "user")
+
+
+def test_chat_raises_llm_provider_error_with_metadata(monkeypatch):
+    from domains.llm.errors import LLMApiError, LLMProviderError
+
+    monkeypatch.setattr(llm_client, "OpenAI", make_error_client(RuntimeError("401 unauthorized")))
+    llm = UnifiedLLM(
+        {
+            "llm_provider": "openai",
+            "openai_api_key": "bad-key",
+            "openai_model": "gpt-4o-mini",
+            "llm_fallback_provider": "openai",
+        }
+    )
+    with pytest.raises(LLMProviderError) as exc_info:
+        llm.chat("sys", "user")
+    err = exc_info.value
+    assert isinstance(err, LLMApiError)
+    assert isinstance(err, RuntimeError)
+    assert err.kind == "auth"
+    assert err.provider == "openai"
+    assert err.model == "gpt-4o-mini"
+    assert "openai/gpt-4o-mini (auth)" in str(err)
