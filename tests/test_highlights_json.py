@@ -1,6 +1,6 @@
 import pytest
 from pydantic import ValidationError
-from domains.highlights.models import HighlightPayload, HighlightItem
+from domains.highlights.models import HighlightPayload
 from domains.llm.summarizer import SermonSummarizer
 from domains.llm.errors import LLMInvalidJsonError
 from core.config import settings

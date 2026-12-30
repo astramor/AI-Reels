@@ -3,8 +3,8 @@
 
 import logging
 import re
-from typing import List, Optional
-from core.commands import run_command, CommandError
+from typing import List
+from core.commands import run_command
 
 # Standard Logger
 logger = logging.getLogger(__name__)

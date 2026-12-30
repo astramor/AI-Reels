@@ -2,7 +2,6 @@ import pytest
 import json
 import srt
 from datetime import timedelta
-from pathlib import Path
 from domains.transcription.processor import SubtitleProcessor
 
 @pytest.fixture

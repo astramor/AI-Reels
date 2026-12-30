@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 from domains.video.hardware import detect_available_nvenc_codecs, assert_nvenc_available, get_best_video_codec
 from core.commands import CommandResult
 

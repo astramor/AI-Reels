@@ -2,7 +2,7 @@ import pytest
 import threading
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from domains.video.renderer import RenderJob, render_clip, run_batch_render, FFmpegError
 from core.config import settings
 

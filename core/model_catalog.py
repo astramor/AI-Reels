@@ -13,7 +13,6 @@ bounded JSON file with a timestamp; credentials are never stored in the cache.
 import json
 import os
 import pathlib
-import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone

@@ -1,6 +1,6 @@
 import pytest
 from pathlib import Path
-from domains.highlights.parser import HighlightParser, Highlight
+from domains.highlights.parser import HighlightParser
 
 def test_load_highlights_from_md(tmp_path):
     md_content = """

@@ -3,7 +3,7 @@
 
 from datetime import timedelta
 import math
-from typing import Union, Optional
+from typing import Union
 
 
 def parse_time_to_seconds(value: Union[str, int, float, timedelta, None]) -> float:

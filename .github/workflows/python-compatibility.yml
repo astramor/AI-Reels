@@ -33,8 +33,7 @@ jobs:
         run: |
           uv run --no-sync python -m compileall -q core domains main.py batch_reels.py build_highlight_spans.py srt_summarizer_local.py video_highlight_pipeline_smart.py check_models.py
 
-      - name: Ruff lint (advisory until pre-existing F401s are cleaned)
-        continue-on-error: true
+      - name: Ruff lint
         run: uv run --with ruff==0.17.7 ruff check .
 
       - name: Run pytest
