@@ -52,7 +52,7 @@ def _make_seeded_env(tmp_path: Path):
 def test_index_serves_offline_html_and_preflight_masks_secrets(tmp_path):
     input_dir, out_root, settings_obj, _ws, _clip = _make_seeded_env(tmp_path)
     app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
 
     res = client.get("/")
     assert res.status_code == 200
@@ -70,7 +70,7 @@ def test_index_serves_offline_html_and_preflight_masks_secrets(tmp_path):
 def test_list_videos_and_workspaces_and_load_workspace_detail(tmp_path):
     input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
     app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
 
     vids = client.get("/api/videos").json()
     assert len(vids["videos"]) == 1
@@ -89,7 +89,7 @@ def test_list_videos_and_workspaces_and_load_workspace_detail(tmp_path):
 def test_save_spans_endpoint_syncs_deliverables_and_rejects_invalid_overlap(tmp_path):
     input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
     app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
 
     payload = {
         "spans": [
@@ -124,7 +124,7 @@ def test_save_spans_endpoint_syncs_deliverables_and_rejects_invalid_overlap(tmp_
 def test_media_deliverable_supports_http_range_and_blocks_traversal(tmp_path):
     input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
     app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
 
     full = client.get(f"/media/deliverables/{ws.run_name}/reel_01_Hoffnung_traegt.mp4")
     assert full.status_code == 200
@@ -169,7 +169,7 @@ def test_job_launch_sse_stream_and_cancel_lifecycle(tmp_path):
         settings_obj=settings_obj,
         job_runner=fake_worker,
     )
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
 
     # 1. Start and stream SSE to completion
     release.set()
@@ -211,3 +211,94 @@ def test_job_launch_sse_stream_and_cancel_lifecycle(tmp_path):
             break
         time.sleep(0.05)
     assert client.get(f"/api/jobs/{job2}").json()["status"] == "cancelled"
+
+
+def test_rejects_untrusted_host_header(tmp_path):
+    input_dir, out_root, settings_obj, _ws, _clip = _make_seeded_env(tmp_path)
+    app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
+    client = TestClient(app, base_url="http://evil.example")
+
+    res = client.get("/api/videos")
+    assert res.status_code == 400
+
+
+def test_rejects_cross_origin_mutating_request(tmp_path):
+    input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
+    app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+
+    res = client.post(
+        f"/api/workspaces/{ws.run_name}/open-folder",
+        headers={"Origin": "https://evil.example"},
+    )
+    assert res.status_code == 403
+
+
+def test_rejects_invalid_provider_and_target_count(tmp_path):
+    input_dir, out_root, settings_obj, _ws, _clip = _make_seeded_env(tmp_path)
+    app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+
+    bad_provider = client.post(
+        "/api/jobs/run",
+        json={"video_name": "Predigt Hoffnung.mp4", "llm_provider": "bogus"},
+    )
+    assert bad_provider.status_code == 422
+
+    bad_count = client.post(
+        "/api/jobs/run",
+        json={"video_name": "Predigt Hoffnung.mp4", "target_count": 0},
+    )
+    assert bad_count.status_code == 422
+
+
+def test_rejects_concurrent_gpu_job_with_409(tmp_path):
+    input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_worker(_service: PipelineService, _req: dict):
+        started.set()
+        release.wait(timeout=3.0)
+        return {"run_name": ws.run_name}
+
+    app = create_app(
+        input_dir=input_dir,
+        out_root=out_root,
+        settings_obj=settings_obj,
+        job_runner=blocking_worker,
+    )
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+
+    first = client.post("/api/jobs/run", json={"video_name": "Predigt Hoffnung.mp4"})
+    assert first.status_code == 202
+    assert started.wait(timeout=2.0)
+
+    try:
+        second = client.post("/api/jobs/run", json={"video_name": "Predigt Hoffnung.mp4"})
+        assert second.status_code == 409
+    finally:
+        release.set()
+        job_id = first.json()["job_id"]
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if client.get(f"/api/jobs/{job_id}").json()["status"] != "running":
+                break
+            time.sleep(0.02)
+
+
+def test_cli_refuses_non_loopback_host_without_allow_remote(tmp_path, monkeypatch):
+    import pytest
+    import uvicorn
+    from ui import app as ui_app
+
+    called = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: called.append((a, kw)))
+    monkeypatch.setattr(ui_app, "load_dotenv_into_environ", lambda *a, **kw: {})
+
+    with pytest.raises(SystemExit) as exc_info:
+        ui_app.main(
+            ["--host", "0.0.0.0", "--input-dir", str(tmp_path), "--out-root", str(tmp_path)]
+        )
+    assert exc_info.value.code != 0
+    assert called == []

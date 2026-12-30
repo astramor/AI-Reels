@@ -23,6 +23,10 @@ _TERMINAL_STATUSES = {"completed", "cancelled", "failed"}
 _MAX_BUFFERED_EVENTS = 500
 
 
+class JobAlreadyRunningError(RuntimeError):
+    """Raised when a new GPU pipeline job is requested while another job is still running."""
+
+
 @dataclass
 class JobRecord:
     """Live state and event buffer for a background pipeline run."""
@@ -173,6 +177,8 @@ class JobManager:
         record.service = service
 
         with self._lock:
+            if any(j.status == "running" for j in self._jobs.values()):
+                raise JobAlreadyRunningError("Es läuft bereits ein Job.")
             self._jobs[job_id] = record
 
         worker_fn = self.job_runner or self._default_worker

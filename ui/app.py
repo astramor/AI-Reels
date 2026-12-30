@@ -9,24 +9,28 @@ import re
 import subprocess
 import webbrowser
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from loguru import logger
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from core.artifacts import RunWorkspace, load_json, slugify_identifier
 from core.config import Settings, load_dotenv_into_environ
 from core.logging_setup import setup_logging
 from core.service import PipelineService
 from core.span_contract import SpanValidationError
-from ui.job_manager import JobManager, JobWorkerFn
+from ui.job_manager import JobAlreadyRunningError, JobManager, JobWorkerFn
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm"}
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+Provider = Literal["ollama", "openrouter", "gemini", "openai", "llama-server"]
 
 
 class SaveSpansPayload(BaseModel):
@@ -41,11 +45,11 @@ class RunJobPayload(BaseModel):
     run_tag: Optional[str] = None
     force: bool = False
     auto_sermon: bool = False
-    llm_provider: Optional[str] = None
+    llm_provider: Optional[Provider] = None
     blur_bg: Optional[bool] = None
     nvenc: Optional[bool] = None
     overlay_title: Optional[bool] = None
-    target_count: Optional[int] = None
+    target_count: Optional[int] = Field(default=None, ge=1, le=20)
 
 
 def _safe_child(base_dir: Path, *parts: str) -> Path:
@@ -176,6 +180,7 @@ def create_app(
     out_root: Optional[Path] = None,
     settings_obj: Optional[Settings] = None,
     job_runner: Optional[JobWorkerFn] = None,
+    allowed_hosts: Sequence[str] = _LOOPBACK_HOSTS,
 ) -> FastAPI:
     """Create the local-only FastAPI application backed by PipelineService."""
     base_settings = (settings_obj or Settings.from_yaml()).model_copy(deep=True)
@@ -192,7 +197,23 @@ def create_app(
         job_runner=job_runner,
     )
 
+    allowed_host_list = list(allowed_hosts)
     app = FastAPI(title="PythonReels Local Studio", version="0.1.0")
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_host_list)
+
+    @app.middleware("http")
+    async def _reject_cross_origin(request: Request, call_next):
+        if request.method not in ("GET", "HEAD", "OPTIONS") and "*" not in allowed_host_list:
+            origin = request.headers.get("origin")
+            if origin is not None:
+                origin_host = urlparse(origin).hostname
+                if not origin_host or origin_host.lower() not in {h.lower() for h in allowed_host_list}:
+                    return JSONResponse(
+                        {"detail": "Cross-Origin-Anfrage abgelehnt."},
+                        status_code=403,
+                    )
+        return await call_next(request)
+
     app.state.input_dir = eff_input
     app.state.out_root = eff_out
     app.state.settings = base_settings
@@ -339,7 +360,10 @@ def create_app(
         req_dict = payload.model_dump()
         req_dict["video_name"] = video_name
         req_dict["video_path"] = str(video_path)
-        record = job_manager.start_job(req_dict)
+        try:
+            record = job_manager.start_job(req_dict)
+        except JobAlreadyRunningError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return record.snapshot()
 
     @app.get("/api/jobs")
@@ -395,6 +419,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="PythonReels Local Web Studio (strictly localhost 127.0.0.1)."
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind-Adresse (Standard: 127.0.0.1).")
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Erlaubt Bind-Adressen außerhalb von Loopback (nur in vertrauenswürdigem LAN nutzen).",
+    )
     parser.add_argument("--port", type=int, default=8420, help="Port (Standard: 8420).")
     parser.add_argument("--input-dir", default=None, help="Quellvideo-Verzeichnis.")
     parser.add_argument("--out-root", default=None, help="Ausgabe-Root-Verzeichnis.")
@@ -406,12 +435,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     setup_logging(verbose=args.verbose, intercept_stdlib=True)
     load_dotenv_into_environ()
 
+    if args.host not in _LOOPBACK_HOSTS and not args.allow_remote:
+        logger.error(
+            f"Unsichere Bind-Adresse '{args.host}' ohne --allow-remote abgelehnt. "
+            "Nutze 127.0.0.1/localhost oder explizit --allow-remote."
+        )
+        raise SystemExit(2)
+
     cfg_path = Path(args.config)
     loaded_settings = Settings.from_yaml(cfg_path) if cfg_path.exists() else Settings()
+    effective_hosts: Sequence[str] = ["*"] if args.allow_remote and args.host not in _LOOPBACK_HOSTS else _LOOPBACK_HOSTS
     app = create_app(
         input_dir=Path(args.input_dir) if args.input_dir else None,
         out_root=Path(args.out_root) if args.out_root else None,
         settings_obj=loaded_settings,
+        allowed_hosts=effective_hosts,
     )
 
     url = f"http://{args.host}:{args.port}"
