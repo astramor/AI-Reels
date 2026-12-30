@@ -582,3 +582,16 @@ def test_openai_client_disables_sdk_retries(monkeypatch):
     llm._create_openai_client("https://api.openai.com/v1", "fake-key")
     assert captured["timeout"] == 45.0
     assert captured["max_retries"] == 0
+
+
+def test_openai_loopback_to_cloud_fallback_blocked_by_default():
+    llm = FailingPrimaryLLM(
+        {
+            "llm_provider": "openai",
+            "openai_base_url": "http://127.0.0.1:18080/v1",
+            "openai_api_key": "local",
+            "llm_fallback_provider": "gemini",
+            "gemini_api_key": "fake-key",
+        }
+    )
+    assert llm.chat("system", "user") == ""

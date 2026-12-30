@@ -203,43 +203,65 @@ def test_pipeline_service_selective_single_reel_rerender_preserves_other_deliver
 def test_generate_reel_spans_preserves_fallback_and_caps_timeout(tmp_path, monkeypatch):
     import build_highlight_spans as spans_mod
     import srt_summarizer_local as summ_mod
-    from domains.highlights.pipeline import generate_reel_spans
+    from core.llm_client import UnifiedLLM
+    from domains.highlights.pipeline import SummarizerRequest, generate_reel_spans
+
+    monkeypatch.delenv("LLM_TIMEOUT", raising=False)
+    monkeypatch.setattr(summ_mod, "load_dotenv_into_environ", lambda *a, **kw: {})
 
     srt_file = tmp_path / "sermon.srt"
     srt_file.write_text("1\n00:00:00,000 --> 00:00:05,000\nHallo Welt.\n", encoding="utf-8")
     work_dir = tmp_path / "work"
     cfg_file = tmp_path / "config.yaml"
-    cfg_file.write_text("llm_provider: ollama\nllm_timeout: 60.0\n", encoding="utf-8")
+    cfg_file.write_text(
+        "llm_provider: ollama\nllm_fallback_provider: llama-server\nllm_timeout: 60.0\n",
+        encoding="utf-8",
+    )
 
-    captured_summ_reqs = []
+    # 1. Verify real UnifiedLLM fallback behavior through srt_summarizer_local.run
     captured_confs = []
+    calls = []
 
-    def fake_summ_run(req):
-        captured_summ_reqs.append(req)
-        # Verify srt_summarizer_local.run builds UnifiedLLM with non-explicit flags & capped timeout
+    class RecordingFallbackLLM(UnifiedLLM):
+        def __init__(self, conf):
+            captured_confs.append(dict(conf))
+            super().__init__(conf)
 
-        class DummyLLM:
-            provider = "ollama"
-            model = "qwen"
+        def _chat_with_provider(self, provider, sys_p, user_p, **kwargs):
+            calls.append(provider)
+            if provider == self.provider:
+                raise RuntimeError("primary down")
+            return "fallback-ok"
 
-            def __init__(self, conf):
-                captured_confs.append(dict(conf))
+    monkeypatch.setattr(summ_mod, "UnifiedLLM", RecordingFallbackLLM)
+    monkeypatch.setattr(spans_mod, "run_span_builder", lambda req: None)
 
-        monkeypatch.setattr(summ_mod, "UnifiedLLM", DummyLLM)
-        monkeypatch.setattr(summ_mod, "srt_items", lambda _p: [])
+    captured_real_llm = []
+    orig_init = RecordingFallbackLLM.__init__
+
+    def spy_init(self, conf):
+        orig_init(self, conf)
+        captured_real_llm.append(self)
+
+    monkeypatch.setattr(RecordingFallbackLLM, "__init__", spy_init)
+    monkeypatch.setattr(summ_mod, "srt_items", lambda _p: [])
+
+    real_run = summ_mod.run
+
+    def wrapped_summ_run(req):
         try:
             real_run(req)
-        except Exception:
+        except ValueError:
+            # Expected because mocked srt_items returned empty
             pass
         (work_dir / "highlights.json").write_text("[]", encoding="utf-8")
         (work_dir / "sermon_predigt.srt").write_text(srt_file.read_text(encoding="utf-8"), encoding="utf-8")
 
-    real_run = summ_mod.run
-    monkeypatch.setattr(summ_mod, "run", fake_summ_run)
-    monkeypatch.setattr(spans_mod, "run_span_builder", lambda req: None)
+    monkeypatch.setattr(summ_mod, "run", wrapped_summ_run)
 
     settings_obj = Settings(
         llm_provider="ollama",
+        llm_fallback_provider="llama-server",
         llm_timeout=60.0,
         summarizer_timeout=900,
     )
@@ -251,12 +273,151 @@ def test_generate_reel_spans_preserves_fallback_and_caps_timeout(tmp_path, monke
         force_rebuild=True,
     )
 
-    assert len(captured_summ_reqs) == 1
     assert captured_confs, "UnifiedLLM sollte mit einer Config initialisiert worden sein"
     conf = captured_confs[0]
     assert conf.get("llm_provider_explicit") is False
     assert conf.get("model_explicit") is False
-    assert conf["llm_timeout"] <= 60.0
+    assert conf["llm_timeout"] == 60.0
+    # Real UnifiedLLM fallback succeeds (local -> local does not need cloud opt-in)
+    assert captured_real_llm[0].chat("sys", "user") == "fallback-ok"
+    assert calls == ["ollama", "llama-server"]
+
+    # 2. req_timeout < base_timeout must use the smaller request timeout
+    captured_confs.clear()
+    try:
+        real_run(
+            SummarizerRequest(
+                srt=str(srt_file),
+                out_dir=str(work_dir),
+                config=str(cfg_file),
+                timeout=30,
+                llm_provider="ollama",
+                provider_explicit=False,
+            )
+        )
+    except ValueError:
+        pass
+    assert captured_confs[-1]["llm_timeout"] == 30.0
+
+    # 3. build_highlight_spans.apply_cli_model_overrides respects explicit=False and allow_cloud_fallback
+    from types import SimpleNamespace
+
+    span_conf = spans_mod.apply_cli_model_overrides(
+        {},
+        SimpleNamespace(
+            llm_provider="ollama",
+            llm_model=None,
+            gemini_model=None,
+            gemini_api_key=None,
+            openrouter_api_key=None,
+            openai_api_key=None,
+            provider_explicit=False,
+            model_explicit=False,
+            allow_cloud_fallback=True,
+        ),
+    )
+    assert span_conf["llm_provider_explicit"] is False
+    assert span_conf["allow_cloud_fallback"] is True
+
+
+def test_summarizer_and_span_builder_honor_env_allow_cloud_fallback_and_llm_timeout(
+    tmp_path, monkeypatch
+):
+    import build_highlight_spans as spans_mod
+    import srt_summarizer_local as summ_mod
+    from types import SimpleNamespace
+    from domains.highlights.pipeline import SummarizerRequest
+
+    srt_file = tmp_path / "sermon.srt"
+    srt_file.write_text("1\n00:00:00,000 --> 00:00:05,000\nHallo Welt.\n", encoding="utf-8")
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("llm_provider: ollama\nllm_timeout: null\n", encoding="utf-8")
+
+    monkeypatch.setenv("ALLOW_CLOUD_FALLBACK", "true")
+    monkeypatch.setenv("LLM_TIMEOUT", "25")
+
+    seen_confs = []
+
+    class DummyLLM:
+        provider = "ollama"
+        model = "qwen"
+        is_cloud_llm = False
+
+        def __init__(self, conf):
+            seen_confs.append(dict(conf))
+
+    monkeypatch.setattr(summ_mod, "UnifiedLLM", DummyLLM)
+    monkeypatch.setattr(summ_mod, "srt_items", lambda _p: [])
+    try:
+        summ_mod.run(
+            SummarizerRequest(
+                srt=str(srt_file),
+                out_dir=str(tmp_path / "work"),
+                config=str(cfg_file),
+                timeout=900,
+                provider_explicit=False,
+            )
+        )
+    except ValueError:
+        pass
+    assert seen_confs[0]["allow_cloud_fallback"] is True
+    assert seen_confs[0]["llm_timeout"] == 25.0
+
+    span_confs = []
+
+    class SpanDummyLLM:
+        provider = "ollama"
+        model = "qwen"
+        is_cloud_llm = False
+
+        def __init__(self, conf):
+            span_confs.append(dict(conf))
+
+    monkeypatch.setattr(spans_mod, "UnifiedLLM", SpanDummyLLM)
+    monkeypatch.setattr(spans_mod, "load_dotenv_into_environ", lambda *a, **kw: {})
+    monkeypatch.setattr(spans_mod, "load_srt", lambda _p: [])
+    hl_file = tmp_path / "highlights.json"
+    hl_file.write_text("[]", encoding="utf-8")
+    spans_mod.run_span_builder(
+        SimpleNamespace(
+            highlights=str(hl_file),
+            srt=str(srt_file),
+            out_md=str(tmp_path / "spans.md"),
+            out_json=str(tmp_path / "spans.json"),
+            captions_out=None,
+            preview_out=None,
+            transcription_json=None,
+            target_count=6,
+            target_min=15,
+            target_max=32,
+            span_target_min=None,
+            span_target_max=None,
+            min_gap_sec=75,
+            spelling_mode=None,
+            llm_titles=False,
+            no_llm=False,
+            config=str(cfg_file),
+            llm_model=None,
+            llm_provider=None,
+            gemini_api_key=None,
+            openrouter_api_key=None,
+            openai_api_key=None,
+            gemini_model=None,
+            title_min=None,
+            title_max=None,
+            church_yaml=None,
+            end_boundary=None,
+            end_forward_tol=None,
+            title_model=None,
+            scoring_model=None,
+            cutting_model=None,
+            caption_model=None,
+            force=False,
+            allow_cloud_fallback=None,
+        )
+    )
+    assert span_confs[0]["allow_cloud_fallback"] is True
+    assert span_confs[0]["llm_timeout"] == 25.0
 
 
 def test_ui_provider_override_marks_explicit(tmp_path):

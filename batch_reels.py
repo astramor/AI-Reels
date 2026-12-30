@@ -834,12 +834,19 @@ def main():
     cfg_path = Path(known.config)
     effective = Settings.from_yaml(cfg_path)
 
-    defaults = {}
-    if cfg_path.exists():
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            defaults = yaml.safe_load(f) or {}
+    # Build argparse defaults from effective Settings (env > .env > YAML > defaults)
+    # so orchestration flags and subprocess handoffs never revert to raw YAML.
+    cli_defaults = {}
+    for field_name in Settings.model_fields:
+        val = getattr(effective, field_name)
+        if isinstance(val, Path):
+            val = "" if str(val) in ("", ".") else str(val)
+        cli_defaults[field_name] = val
+    for yaml_key, field_name in SETTINGS_ALIASES.items():
+        if field_name in cli_defaults:
+            cli_defaults[yaml_key] = cli_defaults[field_name]
 
-    ap = setup_argparse(defaults)
+    ap = setup_argparse(cli_defaults)
     args = ap.parse_args()
 
     # Precedence: CLI > env > .env > YAML > defaults.
@@ -852,6 +859,8 @@ def main():
         target = SETTINGS_ALIASES.get(key, key)
         if hasattr(settings, target) and value not in (None, ""):
             setattr(settings, target, value)
+
+    defaults = {"summarizer_preset": settings.summarizer_preset}
 
     if args.dry_run:
         preflight = UnifiedLLM.from_settings(settings).preflight_check()

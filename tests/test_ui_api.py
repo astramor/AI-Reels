@@ -302,3 +302,36 @@ def test_cli_refuses_non_loopback_host_without_allow_remote(tmp_path, monkeypatc
         )
     assert exc_info.value.code != 0
     assert called == []
+
+
+def test_allows_ipv6_loopback_host_header(tmp_path):
+    input_dir, out_root, settings_obj, _ws, _clip = _make_seeded_env(tmp_path)
+    app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
+    client = TestClient(app, base_url="http://[::1]:8420")
+
+    res = client.get("/api/videos")
+    assert res.status_code == 200
+
+
+def test_rejects_malformed_origin_with_403(tmp_path):
+    input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
+    app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+
+    res = client.post(
+        f"/api/workspaces/{ws.run_name}/open-folder",
+        headers={"Origin": "http://[bad"},
+    )
+    assert res.status_code == 403
+
+
+def test_rejects_cross_port_origin_with_403(tmp_path):
+    input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
+    app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+
+    res = client.post(
+        f"/api/workspaces/{ws.run_name}/open-folder",
+        headers={"Origin": "http://127.0.0.1:9999"},
+    )
+    assert res.status_code == 403

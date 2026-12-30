@@ -774,7 +774,9 @@ class UnifiedLLM:
     def _can_use_fallback(self, primary: str) -> bool:
         if not self.fallback_provider or self.fallback_provider == primary:
             return False
-        primary_is_local = primary in ("ollama", "llama-server")
+        primary_is_local = primary in ("ollama", "llama-server") or (
+            primary == "openai" and _is_local_base_url(self.openai_base_url)
+        )
         fallback_is_cloud = self.fallback_provider in ("openrouter", "openai", "gemini")
         if primary_is_local and fallback_is_cloud and not self.allow_cloud_fallback:
             logger.warning(

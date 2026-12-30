@@ -204,3 +204,76 @@ def test_sync_render_settings_from_args_respects_explicit_keys():
     finally:
         batch_reels.settings.ffmpeg_crf = orig_crf
         batch_reels.settings.ffmpeg_preset = orig_preset
+
+
+def test_env_beats_yaml_for_batch_orchestration_and_subprocess_flags(tmp_path, monkeypatch):
+    """Env-Variablen müssen auch bei Orchestrierungs-Flags und Subprozess-Übergabe über YAML gewinnen."""
+    import sys
+    import batch_reels
+
+    input_dir = tmp_path / "input"
+    out_root = tmp_path / "output"
+    input_dir.mkdir()
+    video = input_dir / "predigt.mp4"
+    video.write_bytes(b"fake")
+    ws_trans = out_root / "predigt" / "work" / "01_transcription"
+    ws_trans.mkdir(parents=True)
+    (ws_trans / "predigt.srt").write_text("1\n00:00:00,000 --> 00:00:05,000\nHallo.\n", encoding="utf-8")
+    (ws_trans / "predigt.json").write_text("{}", encoding="utf-8")
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "whisper: true\n"
+        "build_spans: true\n"
+        "render: true\n"
+        "max_highlights: 10\n"
+        "summarizer_preset: reel\n"
+        "target_count: 6\n"
+        "manifest: ''\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("WHISPER", "false")
+    monkeypatch.setenv("RENDER", "false")
+    monkeypatch.setenv("MAX_HIGHLIGHTS", "3")
+    monkeypatch.setenv("SUMMARIZER_PRESET", "sermon")
+    monkeypatch.setenv("TARGET_COUNT", "2")
+
+    captured_cmds = []
+
+    def fake_run(cmd, **_kwargs):
+        captured_cmds.append([str(part) for part in cmd])
+        return 0
+
+    monkeypatch.setattr(batch_reels, "register_signal_handlers", lambda: None)
+    monkeypatch.setattr(batch_reels, "configure_logging", lambda *a, **kw: None)
+    monkeypatch.setattr(batch_reels, "run", fake_run)
+    monkeypatch.setattr(batch_reels, "execute_transcription", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("whisper must not run")))
+    monkeypatch.setattr(batch_reels, "execute_render_orchestration", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("render must not run")))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "batch_reels.py",
+            "--config",
+            str(cfg),
+            "--input_dir",
+            str(input_dir),
+            "--out_root",
+            str(out_root),
+            "--dry-run",
+        ],
+    )
+
+    orig_snapshot = batch_reels.settings.model_dump()
+    try:
+        batch_reels.main()
+        assert len(captured_cmds) == 2
+        summ_cmd, span_cmd = captured_cmds
+        assert summ_cmd[summ_cmd.index("--max-highlights") + 1] == "3"
+        assert summ_cmd[summ_cmd.index("--preset") + 1] == "sermon"
+        assert span_cmd[span_cmd.index("--target-count") + 1] == "2"
+    finally:
+        for k, v in orig_snapshot.items():
+            setattr(batch_reels.settings, k, v)

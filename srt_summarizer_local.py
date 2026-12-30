@@ -436,10 +436,24 @@ def run(args):
     allow_cloud_fb = getattr(args, "allow_cloud_fallback", None)
     if allow_cloud_fb is not None:
         conf["allow_cloud_fallback"] = bool(allow_cloud_fb)
+    else:
+        env_cloud_fb = os.getenv("ALLOW_CLOUD_FALLBACK", "").strip().lower()
+        if env_cloud_fb:
+            conf["allow_cloud_fallback"] = env_cloud_fb in ("1", "true", "yes", "on")
+
+    env_timeout_raw = os.getenv("LLM_TIMEOUT", "").strip()
+    if env_timeout_raw:
+        base_timeout = float(env_timeout_raw)
+    elif conf.get("llm_timeout") is not None:
+        base_timeout = float(conf["llm_timeout"])
+    else:
+        base_timeout = 120.0
+
     req_timeout = getattr(args, "timeout", None)
     if req_timeout:
-        base_timeout = float(conf.get("llm_timeout", 120.0))
         conf["llm_timeout"] = min(float(req_timeout), base_timeout)
+    else:
+        conf["llm_timeout"] = base_timeout
 
     base_llm = UnifiedLLM(conf)
     llm = base_llm.for_step("summarizer") if hasattr(base_llm, "for_step") else base_llm

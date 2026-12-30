@@ -217,6 +217,17 @@ def run_span_builder(args):
     if "llm_provider" not in config:
         config["llm_provider"] = os.getenv("LLM_PROVIDER", "ollama")
 
+    if getattr(args, "allow_cloud_fallback", None) is None:
+        env_cloud_fb = os.getenv("ALLOW_CLOUD_FALLBACK", "").strip().lower()
+        if env_cloud_fb:
+            config["allow_cloud_fallback"] = env_cloud_fb in ("1", "true", "yes", "on")
+
+    env_timeout_raw = os.getenv("LLM_TIMEOUT", "").strip()
+    if env_timeout_raw:
+        config["llm_timeout"] = float(env_timeout_raw)
+    elif "llm_timeout" in config and config.get("llm_timeout") is None:
+        config["llm_timeout"] = 120.0
+
     use_llm = not args.no_llm
     llm = None
     if use_llm:

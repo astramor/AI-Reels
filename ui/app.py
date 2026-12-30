@@ -29,8 +29,30 @@ from ui.job_manager import JobAlreadyRunningError, JobManager, JobWorkerFn
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".m4v", ".avi", ".webm"}
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
-_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1", "[::1]")
 Provider = Literal["ollama", "openrouter", "gemini", "openai", "llama-server"]
+
+
+def _parse_origin_host_port(origin: str) -> Optional[tuple[str, Optional[int]]]:
+    try:
+        parsed = urlparse(origin)
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80 if parsed.scheme == "http" else None
+    return host.strip("[]").lower(), port
+
+
+def _parse_request_host_port(request: Request) -> Optional[tuple[str, Optional[int]]]:
+    host_header = request.headers.get("host", "")
+    if not host_header:
+        return None
+    scheme = request.url.scheme or "http"
+    return _parse_origin_host_port(f"{scheme}://{host_header}")
 
 
 class SaveSpansPayload(BaseModel):
@@ -206,8 +228,15 @@ def create_app(
         if request.method not in ("GET", "HEAD", "OPTIONS") and "*" not in allowed_host_list:
             origin = request.headers.get("origin")
             if origin is not None:
-                origin_host = urlparse(origin).hostname
-                if not origin_host or origin_host.lower() not in {h.lower() for h in allowed_host_list}:
+                parsed_origin = _parse_origin_host_port(origin)
+                parsed_req = _parse_request_host_port(request)
+                allowed_norm = {h.strip("[]").lower() for h in allowed_host_list}
+                if (
+                    parsed_origin is None
+                    or parsed_req is None
+                    or parsed_origin[0] not in allowed_norm
+                    or parsed_origin != parsed_req
+                ):
                     return JSONResponse(
                         {"detail": "Cross-Origin-Anfrage abgelehnt."},
                         status_code=403,
@@ -452,7 +481,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         allowed_hosts=effective_hosts,
     )
 
-    url = f"http://{args.host}:{args.port}"
+    url_host = f"[{args.host}]" if ":" in args.host and not args.host.startswith("[") else args.host
+    url = f"http://{url_host}:{args.port}"
     logger.info(f"Starte PythonReels Local Studio auf {url}")
     if args.open:
         webbrowser.open(url)
