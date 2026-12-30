@@ -277,3 +277,20 @@ def test_env_beats_yaml_for_batch_orchestration_and_subprocess_flags(tmp_path, m
     finally:
         for k, v in orig_snapshot.items():
             setattr(batch_reels.settings, k, v)
+
+
+def test_invalid_llm_provider_rejected():
+    with pytest.raises(ValidationError):
+        Settings(llm_provider="unknown-provider")
+
+
+def test_llm_provider_case_insensitive_and_alias():
+    assert Settings(llm_provider="  Gemini  ").llm_provider == "gemini"
+    assert Settings(llm_provider="gemini-api").llm_provider == "gemini-api"
+    assert Settings(llm_provider="LLAMA-SERVER").llm_provider == "llama-server"
+
+
+@pytest.mark.parametrize("bad_count", [0, -1, 21])
+def test_invalid_target_count_rejected(bad_count):
+    with pytest.raises(ValidationError):
+        Settings(target_count=bad_count)

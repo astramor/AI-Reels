@@ -1,9 +1,9 @@
 from contextvars import ContextVar
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Literal, Optional, Tuple, Type
 import os
 import shutil
 import yaml
@@ -122,6 +122,16 @@ def get_default_device() -> str:
 def get_default_compute_type() -> str:
     return "float16" if shutil.which("nvidia-smi") else "int8"
 
+LLMProvider = Literal[
+    "ollama",
+    "openrouter",
+    "gemini",
+    "gemini-api",
+    "openai",
+    "llama-server",
+]
+
+
 class Settings(BaseSettings):
     """
     Zentrale Konfigurationsklasse für die gesamte Anwendung.
@@ -130,7 +140,7 @@ class Settings(BaseSettings):
 
     # --- API Keys & Provider ---
     gemini_api_key: Optional[SecretStr] = Field(default=None, validation_alias="GEMINI_API_KEY")
-    llm_provider: str = Field(default="ollama", validation_alias="LLM_PROVIDER")
+    llm_provider: LLMProvider = Field(default="ollama", validation_alias="LLM_PROVIDER")
     llm_model: str = Field(default="qwen2.5:14b-instruct-q6_K", validation_alias="LLM_MODEL")
     gemini_model: str = Field(default="gemini-3.6-flash", validation_alias="GEMINI_MODEL")
     openrouter_model: Optional[str] = Field(default=None, validation_alias="OPENROUTER_MODEL")
@@ -222,7 +232,7 @@ class Settings(BaseSettings):
     summarizer_timeout: int = Field(default=900, validation_alias="SUMMARIZER_TIMEOUT")
     strict_snap_tol: int = Field(default=8, validation_alias="STRICT_SNAP_TOL")
     min_gap_sec: int = Field(default=75, validation_alias="MIN_GAP_SEC")
-    target_count: int = Field(default=6, validation_alias="TARGET_COUNT")
+    target_count: int = Field(default=6, validation_alias="TARGET_COUNT", ge=1, le=20)
     max_highlights: int = Field(default=10, validation_alias="MAX_HIGHLIGHTS")
     fix_spelling: bool = Field(default=False, validation_alias="FIX_SPELLING")
     spelling_mode: str = Field(default="clips", validation_alias="SPELLING_MODE")
@@ -303,6 +313,13 @@ class Settings(BaseSettings):
     export_srt: bool = Field(default=False, validation_alias="EXPORT_SRT")
     subtitle_style: Optional[str] = Field(default=None, validation_alias="SUBTITLE_STYLE")
     reel: bool = Field(default=False, validation_alias="REEL")
+
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _normalize_llm_provider(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
     model_config = SettingsConfigDict(
         env_file=".env",
