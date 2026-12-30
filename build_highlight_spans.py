@@ -22,6 +22,7 @@ import yaml
 from loguru import logger
 
 from core.artifacts import build_reel_filename, generate_review_preview_html, save_json
+from core.commands import warn_deprecated_api_key_flags
 from core.config import load_dotenv_into_environ
 from core.llm_client import UnifiedLLM, set_step_llm_override
 from core.prompts import (  # noqa: F401
@@ -118,6 +119,7 @@ def _set_model_for_provider(config, provider, model):
 
 def apply_cli_model_overrides(config, args):
     """Apply only explicitly supplied CLI provider/model/key overrides."""
+    warn_deprecated_api_key_flags(args, warn_fn=logger.warning)
     llm_provider = getattr(args, "llm_provider", None)
     if llm_provider:
         config["llm_provider"] = llm_provider
@@ -185,9 +187,9 @@ def main(argv=None):
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--llm-model", default=None)
     ap.add_argument("--llm-provider", default=None)
-    ap.add_argument("--gemini-api-key", default=None)
-    ap.add_argument("--openrouter-api-key", default=None)
-    ap.add_argument("--openai-api-key", default=None)
+    ap.add_argument("--gemini-api-key", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--openrouter-api-key", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--openai-api-key", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--gemini-model", default=None)
 
     ap.add_argument("--title-min")

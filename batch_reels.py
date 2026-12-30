@@ -19,7 +19,12 @@ import yaml
 from loguru import logger
 
 from core.artifacts import RunWorkspace, build_reel_filename, slugify_identifier
-from core.commands import ProcessRegistry, redact_command, run_command
+from core.commands import (
+    ProcessRegistry,
+    redact_command,
+    run_command,
+    warn_deprecated_api_key_flags,
+)
 from core.config import SETTINGS_ALIASES, Settings, load_dotenv_into_environ, settings
 from core.llm_client import UnifiedLLM
 from core.logging_setup import attach_file_log_sink, setup_logging
@@ -384,9 +389,9 @@ def setup_argparse(defaults):
     ap.add_argument("--llm-model", default=None)
     ap.add_argument("--llm-provider", default=None)
     ap.add_argument("--llm-fallback-provider", default=None)
-    ap.add_argument("--gemini-api-key", default=None)
-    ap.add_argument("--openrouter-api-key", default=None)
-    ap.add_argument("--openai-api-key", default=None)
+    ap.add_argument("--gemini-api-key", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--openrouter-api-key", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--openai-api-key", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--gemini-model", default=None)
     ap.add_argument("--openai-base-url", default=None)
     ap.add_argument("--openrouter-base-url", default=None)
@@ -848,6 +853,7 @@ def main():
 
     ap = setup_argparse(cli_defaults)
     args = ap.parse_args()
+    warn_deprecated_api_key_flags(args, warn_fn=logger.warning)
 
     # Precedence: CLI > env > .env > YAML > defaults.
     for field_name in Settings.model_fields:

@@ -96,6 +96,27 @@ def redact_command(command: List[str]) -> List[str]:
     return redacted
 
 
+_DEPRECATED_API_KEY_FLAGS = (
+    ("gemini_api_key", "--gemini-api-key", "GEMINI_API_KEY"),
+    ("openrouter_api_key", "--openrouter-api-key", "OPENROUTER_API_KEY"),
+    ("openai_api_key", "--openai-api-key", "OPENAI_API_KEY"),
+)
+
+
+def warn_deprecated_api_key_flags(args, warn_fn: Optional[Callable[[str], None]] = None) -> List[str]:
+    """Warn (without exposing secret values) when API keys are supplied via CLI flags."""
+    emit = warn_fn or logger.warning
+    flagged: List[str] = []
+    for attr, flag, env_name in _DEPRECATED_API_KEY_FLAGS:
+        if getattr(args, attr, None):
+            flagged.append(flag)
+            emit(
+                f"CLI-Flag '{flag}' ist veraltet (deprecated) und in Prozesslisten sichtbar. "
+                f"Bitte stattdessen Umgebungsvariable '{env_name}' oder '.env' verwenden."
+            )
+    return flagged
+
+
 class CommandError(Exception):
     """Exception für fehlgeschlagene Kommandos."""
     def __init__(self, result: CommandResult):

@@ -30,6 +30,7 @@ import yaml
 from loguru import logger
 
 from core.artifacts import save_json
+from core.commands import warn_deprecated_api_key_flags
 from core.config import load_dotenv_into_environ
 from core.llm_client import UnifiedLLM
 from core.prompts import (
@@ -421,6 +422,7 @@ def run(args):
         conf["model_explicit"] = bool(getattr(args, "model_explicit", True))
 
     # 3. Explicit API-key overrides win over environment and YAML.
+    warn_deprecated_api_key_flags(args, warn_fn=logger.warning)
     gemini_key = getattr(args, "gemini_api_key", None)
     if gemini_key:
         conf["gemini_api_key"] = gemini_key
@@ -785,9 +787,9 @@ def main():
     ap.add_argument("--config", default="config.yaml")
     ap.add_argument("--model", default=None)
     ap.add_argument("--llm-provider", default=None)
-    ap.add_argument("--gemini-api-key", default=None)
-    ap.add_argument("--openrouter-api-key", default=None)
-    ap.add_argument("--openai-api-key", default=None)
+    ap.add_argument("--gemini-api-key", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--openrouter-api-key", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--openai-api-key", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--export-sermon-srt")
     ap.add_argument("--sermon-start")
     ap.add_argument("--sermon-end")

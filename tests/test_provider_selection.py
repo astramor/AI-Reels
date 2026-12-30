@@ -311,3 +311,87 @@ def test_execute_span_builder_handoff_passes_provider_model_and_key(tmp_path, mo
     assert command[command.index("--llm-model") + 1] == "deepseek/deepseek-v4.1-flash"
     assert "--openrouter-api-key" not in command
     assert env.get("OPENROUTER_API_KEY") == "fake-openrouter-key"
+
+
+def test_api_key_cli_flags_hidden_from_help(capsys):
+    import build_highlight_spans as spans_mod
+    import srt_summarizer_local as summ_mod
+    import sys
+
+    help_text = batch_reels.setup_argparse({}).format_help()
+    for flag in ("--gemini-api-key", "--openrouter-api-key", "--openai-api-key"):
+        assert flag not in help_text
+
+    with pytest.raises(SystemExit):
+        spans_mod.main(["--help"])
+    spans_help = capsys.readouterr().out
+    for flag in ("--gemini-api-key", "--openrouter-api-key", "--openai-api-key"):
+        assert flag not in spans_help
+
+    orig_argv = sys.argv
+    try:
+        sys.argv = ["srt_summarizer_local.py", "--help"]
+        with pytest.raises(SystemExit):
+            summ_mod.main()
+    finally:
+        sys.argv = orig_argv
+    summ_help = capsys.readouterr().out
+    for flag in ("--gemini-api-key", "--openrouter-api-key", "--openai-api-key"):
+        assert flag not in summ_help
+
+
+def test_api_key_cli_flags_warn_without_leaking_secret(tmp_path, monkeypatch):
+    from loguru import logger
+    import build_highlight_spans as spans_mod
+    import srt_summarizer_local as summ_mod
+    from domains.highlights.pipeline import SummarizerRequest
+
+    secret = "sk-super-secret-do-not-log-12345"
+    messages = []
+    sink_id = logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        srt_file = tmp_path / "sermon.srt"
+        srt_file.write_text("1\n00:00:00,000 --> 00:00:05,000\nHallo.\n", encoding="utf-8")
+        cfg_file = tmp_path / "config.yaml"
+        cfg_file.write_text("llm_provider: ollama\n", encoding="utf-8")
+
+        class DummyLLM:
+            provider = "ollama"
+            model = "qwen"
+            is_cloud_llm = False
+
+            def __init__(self, _conf):
+                pass
+
+        monkeypatch.setattr(summ_mod, "UnifiedLLM", DummyLLM)
+        monkeypatch.setattr(summ_mod, "srt_items", lambda _p: [])
+        try:
+            summ_mod.run(
+                SummarizerRequest(
+                    srt=str(srt_file),
+                    out_dir=str(tmp_path / "work"),
+                    config=str(cfg_file),
+                    openai_api_key=secret,
+                )
+            )
+        except ValueError:
+            pass
+
+        spans_mod.apply_cli_model_overrides(
+            {},
+            SimpleNamespace(
+                llm_provider=None,
+                llm_model=None,
+                gemini_model=None,
+                gemini_api_key=None,
+                openrouter_api_key=None,
+                openai_api_key=secret,
+            ),
+        )
+    finally:
+        logger.remove(sink_id)
+
+    joined = "\n".join(messages)
+    assert "deprecated" in joined.lower() or "veraltet" in joined.lower()
+    assert "--openai-api-key" in joined
+    assert secret not in joined
