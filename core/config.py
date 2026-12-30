@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 import os
 import shutil
 import yaml
+from loguru import logger
 
 SETTINGS_ALIASES = {
     "manifest": "manifest_path",
@@ -65,8 +66,9 @@ def load_yaml_defaults(yaml_path: Path = Path("config.yaml")) -> dict:
     try:
         with open(yaml_path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-    except Exception:
-        return {}
+    except (yaml.YAMLError, OSError) as exc:
+        logger.error(f"Fehler beim Laden von {yaml_path}: {exc}")
+        raise
     if not isinstance(data, dict):
         return {}
     mapped = {SETTINGS_ALIASES.get(key, key): value for key, value in data.items()}

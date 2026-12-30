@@ -199,7 +199,12 @@ def _sync_render_settings_from_args(args) -> None:
     """Sync CLI/Namespace render overrides into the shared Pydantic settings."""
     if args is None:
         return
+    explicit_keys = getattr(args, "_explicit_keys", None)
     for key, value in vars(args).items():
+        if key.startswith("_"):
+            continue
+        if explicit_keys is not None and key not in explicit_keys:
+            continue
         target = SETTINGS_ALIASES.get(key, key)
         if hasattr(settings, target) and value not in (None, ""):
             setattr(settings, target, value)
@@ -444,6 +449,17 @@ def setup_argparse(defaults):
     ap.add_argument("--fallback-third", default="none")
     ap.set_defaults(**defaults)
     return ap
+
+
+def explicit_cli_args(argv: list[str]) -> dict:
+    """Return only the CLI options that were explicitly supplied in argv."""
+    probe = setup_argparse({})
+    probe.argument_default = argparse.SUPPRESS
+    probe._defaults.clear()
+    for action in probe._actions:
+        if action.dest != "help":
+            action.default = argparse.SUPPRESS
+    return vars(probe.parse_args(argv))
 
 
 def execute_transcription(vid, stem, out_whisper_dir, args):
@@ -815,17 +831,24 @@ def main():
     conf_parser.add_argument("--config", default="config.yaml")
     known, _ = conf_parser.parse_known_args()
 
+    cfg_path = Path(known.config)
+    effective = Settings.from_yaml(cfg_path)
+
     defaults = {}
-    if Path(known.config).exists():
-        with open(known.config, "r", encoding="utf-8") as f:
+    if cfg_path.exists():
+        with open(cfg_path, "r", encoding="utf-8") as f:
             defaults = yaml.safe_load(f) or {}
 
     ap = setup_argparse(defaults)
     args = ap.parse_args()
 
-    # Sync explicit CLI overrides into the global Pydantic settings.
-    # Empty string defaults must not overwrite values loaded from config.yaml.
-    for key, value in vars(args).items():
+    # Precedence: CLI > env > .env > YAML > defaults.
+    for field_name in Settings.model_fields:
+        setattr(settings, field_name, getattr(effective, field_name))
+
+    explicit = explicit_cli_args(sys.argv[1:])
+    args._explicit_keys = set(explicit.keys())
+    for key, value in explicit.items():
         target = SETTINGS_ALIASES.get(key, key)
         if hasattr(settings, target) and value not in (None, ""):
             setattr(settings, target, value)

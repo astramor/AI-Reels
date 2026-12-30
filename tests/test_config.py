@@ -95,3 +95,112 @@ def test_import_batch_reels_has_no_logging_side_effect(tmp_path):
     )
     assert res.returncode == 0
     assert not (tmp_path / "logs").exists()
+
+
+def test_load_yaml_defaults_raises_on_invalid_yaml(tmp_path):
+    """Kaputte config.yaml darf nicht stillschweigend zu {} führen."""
+    import yaml
+    from core.config import load_yaml_defaults
+
+    bad_yaml = tmp_path / "config.yaml"
+    bad_yaml.write_text("crf: [unclosed\n", encoding="utf-8")
+
+    with pytest.raises(yaml.YAMLError):
+        load_yaml_defaults(bad_yaml)
+
+
+def test_explicit_cli_args_ignores_defaults_and_captures_flags():
+    """Nur explizit übergebene CLI-Flags dürfen im Ergebnis auftauchen."""
+    import batch_reels
+
+    parsed = batch_reels.explicit_cli_args(["--input_dir", "input"])
+    assert parsed == {"input_dir": "input"}
+    assert "crf" not in parsed
+    assert "whisper_compute_type" not in parsed
+    assert "face_track" not in parsed
+
+    with_flag = batch_reels.explicit_cli_args(
+        ["--input_dir", "input", "--crf", "18", "--no-face-track"]
+    )
+    assert with_flag == {
+        "input_dir": "input",
+        "crf": 18,
+        "face_track": False,
+    }
+
+
+def test_env_beats_yaml_in_batch_cli(tmp_path, monkeypatch):
+    """In batch_reels.main() muss Env vor config.yaml und vor Argparse-Defaults gewinnen."""
+    import sys
+    import batch_reels
+
+    input_dir = tmp_path / "input"
+    out_root = tmp_path / "output"
+    input_dir.mkdir()
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "crf: 17\n"
+        "face_track: false\n"
+        "whisper_compute_type: float16\n"
+        "preset: slow\n"
+        "manifest: ''\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FFMPEG_CRF", "30")
+    monkeypatch.setenv("FACE_TRACK", "true")
+    monkeypatch.setenv("WHISPER_COMPUTE_TYPE", "int8")
+    monkeypatch.delenv("FFMPEG_PRESET", raising=False)
+
+    monkeypatch.setattr(batch_reels, "register_signal_handlers", lambda: None)
+    monkeypatch.setattr(batch_reels, "configure_logging", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "batch_reels.py",
+            "--config",
+            str(cfg),
+            "--input_dir",
+            str(input_dir),
+            "--out_root",
+            str(out_root),
+            "--dry-run",
+        ],
+    )
+
+    # Restore global settings afterwards so other tests are unaffected
+    orig_snapshot = batch_reels.settings.model_dump()
+    try:
+        batch_reels.main()
+        assert batch_reels.settings.ffmpeg_crf == 30
+        assert batch_reels.settings.face_track is True
+        assert batch_reels.settings.whisper_compute_type == "int8"
+        assert batch_reels.settings.ffmpeg_preset == "slow"
+    finally:
+        for k, v in orig_snapshot.items():
+            setattr(batch_reels.settings, k, v)
+
+
+def test_sync_render_settings_from_args_respects_explicit_keys():
+    """_sync_render_settings_from_args darf nicht-explizite Defaults nicht über Env schreiben."""
+    from types import SimpleNamespace
+    import batch_reels
+
+    orig_crf = batch_reels.settings.ffmpeg_crf
+    orig_preset = batch_reels.settings.ffmpeg_preset
+    try:
+        batch_reels.settings.ffmpeg_crf = 30
+        batch_reels.settings.ffmpeg_preset = "slow"
+        args = SimpleNamespace(
+            crf=17,
+            preset="fast",
+            _explicit_keys={"preset"},
+        )
+        batch_reels._sync_render_settings_from_args(args)
+        assert batch_reels.settings.ffmpeg_crf == 30
+        assert batch_reels.settings.ffmpeg_preset == "fast"
+    finally:
+        batch_reels.settings.ffmpeg_crf = orig_crf
+        batch_reels.settings.ffmpeg_preset = orig_preset
