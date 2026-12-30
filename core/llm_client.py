@@ -608,7 +608,13 @@ class UnifiedLLM:
     def from_settings(cls, settings_obj: Any, step: Optional[str] = None) -> "UnifiedLLM":
         """Build a UnifiedLLM instance directly from core.config.Settings."""
         gemini_key = getattr(settings_obj, "gemini_api_key", None)
+        openai_key = getattr(settings_obj, "openai_api_key", None)
         openrouter_key = getattr(settings_obj, "openrouter_api_key", None)
+        openai_key_val = (
+            openai_key.get_secret_value()
+            if hasattr(openai_key, "get_secret_value")
+            else (openai_key or "")
+        )
         config: Dict[str, Any] = {
             "llm_provider": getattr(settings_obj, "llm_provider", "ollama"),
             "llm_model": getattr(settings_obj, "llm_model", DEFAULT_MODEL),
@@ -618,7 +624,7 @@ class UnifiedLLM:
             "ollama_model": getattr(settings_obj, "ollama_model", None),
             "llama_server_model": getattr(settings_obj, "llama_server_model", None),
             "gemini_api_key": gemini_key.get_secret_value() if gemini_key else "",
-            "openai_api_key": getattr(settings_obj, "openai_api_key", "") or "",
+            "openai_api_key": openai_key_val,
             "openai_base_url": getattr(settings_obj, "openai_base_url", DEFAULT_OPENAI_BASE_URL),
             "openrouter_api_key": openrouter_key.get_secret_value() if openrouter_key else "",
             "openrouter_base_url": getattr(settings_obj, "openrouter_base_url", DEFAULT_OPENROUTER_BASE_URL),

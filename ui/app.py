@@ -225,16 +225,22 @@ def create_app(
 
     @app.middleware("http")
     async def _reject_cross_origin(request: Request, call_next):
-        if request.method not in ("GET", "HEAD", "OPTIONS") and "*" not in allowed_host_list:
+        if request.method not in ("GET", "HEAD", "OPTIONS"):
+            if request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+                return JSONResponse(
+                    {"detail": "Cross-Site-Anfrage abgelehnt."},
+                    status_code=403,
+                )
             origin = request.headers.get("origin")
             if origin is not None:
                 parsed_origin = _parse_origin_host_port(origin)
                 parsed_req = _parse_request_host_port(request)
                 allowed_norm = {h.strip("[]").lower() for h in allowed_host_list}
+                enforce_allowlist = "*" not in allowed_host_list
                 if (
                     parsed_origin is None
                     or parsed_req is None
-                    or parsed_origin[0] not in allowed_norm
+                    or (enforce_allowlist and parsed_origin[0] not in allowed_norm)
                     or parsed_origin != parsed_req
                 ):
                     return JSONResponse(

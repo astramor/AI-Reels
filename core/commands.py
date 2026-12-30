@@ -117,15 +117,22 @@ def warn_deprecated_api_key_flags(args, warn_fn: Optional[Callable[[str], None]]
     return flagged
 
 
+_MAX_ERROR_STDERR_CHARS = 4096
+
+
 class CommandError(Exception):
     """Exception für fehlgeschlagene Kommandos."""
     def __init__(self, result: CommandResult):
         self.result = result
         safe_cmd = redact_command(result.command)
+        stderr_text = result.stderr.strip()
+        if len(stderr_text) > _MAX_ERROR_STDERR_CHARS:
+            omitted = len(stderr_text) - _MAX_ERROR_STDERR_CHARS
+            stderr_text = f"[... truncated {omitted} chars ...]\n{stderr_text[-_MAX_ERROR_STDERR_CHARS:]}"
         super().__init__(
             f"Command failed with exit code {result.returncode}: "
             f"{' '.join(shlex.quote(c) for c in safe_cmd)}\n"
-            f"Stderr: {result.stderr.strip()}"
+            f"Stderr: {stderr_text}"
         )
 
 

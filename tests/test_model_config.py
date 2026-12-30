@@ -110,7 +110,7 @@ def test_empty_or_null_yaml_api_keys_do_not_erase_environment(tmp_path, monkeypa
     assert "gemini_api_key" not in defaults
 
     settings = Settings(**defaults)
-    assert settings.openai_api_key == "env-openai"
+    assert settings.openai_api_key.get_secret_value() == "env-openai"
     assert settings.gemini_api_key.get_secret_value() == "env-gemini"
 
 
@@ -128,7 +128,7 @@ def test_environment_api_keys_win_over_non_empty_yaml(tmp_path, monkeypatch):
     assert "gemini_api_key" not in defaults
 
     settings = Settings(**defaults)
-    assert settings.openai_api_key == "env-openai"
+    assert settings.openai_api_key.get_secret_value() == "env-openai"
     assert settings.gemini_api_key.get_secret_value() == "env-gemini"
 
 
@@ -146,7 +146,7 @@ def test_non_empty_yaml_api_keys_are_used_when_environment_absent(tmp_path, monk
     assert defaults["gemini_api_key"] == "yaml-gemini"
 
     settings = Settings(**defaults)
-    assert settings.openai_api_key == "yaml-openai"
+    assert settings.openai_api_key.get_secret_value() == "yaml-openai"
     assert settings.gemini_api_key.get_secret_value() == "yaml-gemini"
 
 

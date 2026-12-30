@@ -335,3 +335,71 @@ def test_rejects_cross_port_origin_with_403(tmp_path):
         headers={"Origin": "http://127.0.0.1:9999"},
     )
     assert res.status_code == 403
+
+
+def test_remote_mode_still_rejects_cross_origin_request(tmp_path):
+    input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
+    app = create_app(
+        input_dir=input_dir,
+        out_root=out_root,
+        settings_obj=settings_obj,
+        allowed_hosts=["*"],
+    )
+    client = TestClient(app, base_url="http://192.168.1.50:8420")
+
+    res = client.post(
+        f"/api/workspaces/{ws.run_name}/open-folder",
+        headers={"Origin": "https://evil.example"},
+    )
+    assert res.status_code == 403
+
+
+def test_rejects_sec_fetch_site_cross_site_without_origin(tmp_path):
+    input_dir, out_root, settings_obj, ws, _clip = _make_seeded_env(tmp_path)
+    app = create_app(input_dir=input_dir, out_root=out_root, settings_obj=settings_obj)
+    client = TestClient(app, base_url="http://127.0.0.1:8420")
+
+    res = client.post(
+        f"/api/workspaces/{ws.run_name}/open-folder",
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert res.status_code == 403
+
+
+def test_failed_thread_start_does_not_permanently_lock_job_manager(tmp_path, monkeypatch):
+    import threading as th
+    from ui.job_manager import JobManager
+
+    input_dir = tmp_path / "input"
+    out_root = tmp_path / "output"
+    input_dir.mkdir()
+    out_root.mkdir()
+
+    mgr = JobManager(
+        input_dir=input_dir,
+        out_root=out_root,
+        base_settings=Settings(),
+        job_runner=lambda _svc, _req: {"run_name": "ok"},
+    )
+
+    real_start = th.Thread.start
+    attempts = {"n": 0}
+
+    def flaky_start(self):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(th.Thread, "start", flaky_start)
+
+    import pytest
+
+    with pytest.raises(RuntimeError, match="can't start new thread"):
+        mgr.start_job({"video_name": "a.mp4"})
+
+    rec = mgr.start_job({"video_name": "a.mp4"})
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and rec.status == "running":
+        time.sleep(0.02)
+    assert rec.status == "completed"

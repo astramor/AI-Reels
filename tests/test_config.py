@@ -294,3 +294,10 @@ def test_llm_provider_case_insensitive_and_alias():
 def test_invalid_target_count_rejected(bad_count):
     with pytest.raises(ValidationError):
         Settings(target_count=bad_count)
+
+
+def test_openai_api_key_is_secret_str():
+    s = Settings(openai_api_key="sk-secret-openai-999")
+    assert "sk-secret-openai-999" not in repr(s)
+    assert s.openai_api_key is not None
+    assert s.openai_api_key.get_secret_value() == "sk-secret-openai-999"

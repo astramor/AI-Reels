@@ -153,3 +153,16 @@ def test_cancel_token_cancels_only_its_own_run_id():
         canceller.join(timeout=2.0)
         ProcessRegistry.terminate_run("run-b", timeout=1.0)
         assert proc_b.poll() is not None
+
+
+def test_command_error_truncates_huge_stderr():
+    from core.commands import CommandError, CommandResult
+
+    huge_stderr = ("A" * 10_000) + "\nFINAL_ROOT_CAUSE_LINE"
+    err = CommandError(
+        CommandResult(command=["ffmpeg", "-i", "x.mp4"], returncode=1, stdout="", stderr=huge_stderr)
+    )
+    msg = str(err)
+    assert "FINAL_ROOT_CAUSE_LINE" in msg
+    assert "truncated" in msg.lower()
+    assert len(msg) < 4600

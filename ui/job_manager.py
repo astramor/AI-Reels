@@ -233,7 +233,12 @@ class JobManager:
                 self._publish(record, None)
 
         thread = threading.Thread(target=_thread_target, name=f"reel-job-{job_id}", daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            with self._lock:
+                self._jobs.pop(job_id, None)
+            raise
         return record
 
     def get_job(self, job_id: str) -> Optional[JobRecord]:

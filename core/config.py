@@ -150,7 +150,7 @@ class Settings(BaseSettings):
 
     # --- OpenAI-compatible providers (OpenRouter, llama-server, etc.) ---
     openai_base_url: str = Field(default="https://api.openai.com/v1", validation_alias="OPENAI_BASE_URL")
-    openai_api_key: str = Field(default="", validation_alias="OPENAI_API_KEY")
+    openai_api_key: Optional[SecretStr] = Field(default=None, validation_alias="OPENAI_API_KEY")
     openrouter_base_url: str = Field(default="https://openrouter.ai/api/v1", validation_alias="OPENROUTER_BASE_URL")
     openrouter_api_key: Optional[SecretStr] = Field(default=None, validation_alias="OPENROUTER_API_KEY")
     openrouter_json_mode: str = Field(default="unknown", validation_alias="OPENROUTER_JSON_MODE")
