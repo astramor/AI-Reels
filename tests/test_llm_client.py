@@ -542,3 +542,43 @@ def test_unified_llm_records_and_aggregates_token_and_latency_telemetry(monkeypa
     assert summary["total_tokens"] == 330
     assert summary["total_latency_sec"] >= 0.0
     assert "openrouter/deepseek/deepseek-v4.1-flash-1017" in summary["by_provider"]
+
+
+def test_local_to_cloud_fallback_blocked_by_default():
+    llm = FailingPrimaryLLM(
+        {
+            "llm_provider": "ollama",
+            "llm_fallback_provider": "gemini",
+            "gemini_api_key": "fake-key",
+        }
+    )
+    assert llm.chat("system", "user") == ""
+
+
+def test_local_to_cloud_fallback_allowed_with_opt_in():
+    llm = FailingPrimaryLLM(
+        {
+            "llm_provider": "ollama",
+            "llm_fallback_provider": "gemini",
+            "gemini_api_key": "fake-key",
+            "allow_cloud_fallback": True,
+        }
+    )
+    assert llm.chat("system", "user") == "fallback response"
+
+
+def test_openai_client_disables_sdk_retries(monkeypatch):
+    captured = {}
+
+    class RecordingOpenAI:
+        def __init__(self, base_url, api_key, timeout=None, max_retries=None):
+            captured["base_url"] = base_url
+            captured["api_key"] = api_key
+            captured["timeout"] = timeout
+            captured["max_retries"] = max_retries
+
+    monkeypatch.setattr(llm_client, "OpenAI", RecordingOpenAI)
+    llm = UnifiedLLM({"llm_provider": "openai", "openai_api_key": "fake-key", "llm_timeout": 45.0})
+    llm._create_openai_client("https://api.openai.com/v1", "fake-key")
+    assert captured["timeout"] == 45.0
+    assert captured["max_retries"] == 0

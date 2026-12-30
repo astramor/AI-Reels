@@ -151,6 +151,8 @@ class JobManager:
             val = req.get(override_key)
             if val is not None and hasattr(run_settings, override_key):
                 setattr(run_settings, override_key, val)
+                if override_key == "llm_provider":
+                    run_settings.llm_provider_explicit = True
 
         record = JobRecord(
             job_id=job_id,

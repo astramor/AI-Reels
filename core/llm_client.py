@@ -441,6 +441,7 @@ class UnifiedLLM:
 
         fallback = str(self.config.get("llm_fallback_provider", "ollama")).lower()
         self.fallback_provider = "gemini" if fallback == "gemini-api" else fallback
+        self.allow_cloud_fallback = bool(self.config.get("allow_cloud_fallback", False))
 
         self.is_gemini = self.provider == "gemini"
         self.is_openai = self.provider in ("openai", "openrouter", "llama-server")
@@ -625,6 +626,7 @@ class UnifiedLLM:
             "llama_server_base_url": getattr(settings_obj, "llama_server_base_url", DEFAULT_LLAMA_SERVER_BASE_URL),
             "ollama_host": getattr(settings_obj, "ollama_host", DEFAULT_OLLAMA_HOST),
             "llm_fallback_provider": getattr(settings_obj, "llm_fallback_provider", "ollama"),
+            "allow_cloud_fallback": bool(getattr(settings_obj, "allow_cloud_fallback", False)),
             "llm_timeout": getattr(settings_obj, "llm_timeout", 120.0),
             "llm_max_retries": getattr(settings_obj, "llm_max_retries", 2),
             "gemini_request_delay": getattr(settings_obj, "gemini_request_delay", 0.0),
@@ -757,9 +759,30 @@ class UnifiedLLM:
 
     def _create_openai_client(self, base_url: str, api_key: str) -> Any:
         try:
-            return OpenAI(base_url=base_url, api_key=api_key, timeout=self.timeout)
+            return OpenAI(
+                base_url=base_url,
+                api_key=api_key,
+                timeout=self.timeout,
+                max_retries=0,
+            )
         except TypeError:
-            return OpenAI(base_url=base_url, api_key=api_key)
+            try:
+                return OpenAI(base_url=base_url, api_key=api_key, timeout=self.timeout)
+            except TypeError:
+                return OpenAI(base_url=base_url, api_key=api_key)
+
+    def _can_use_fallback(self, primary: str) -> bool:
+        if not self.fallback_provider or self.fallback_provider == primary:
+            return False
+        primary_is_local = primary in ("ollama", "llama-server")
+        fallback_is_cloud = self.fallback_provider in ("openrouter", "openai", "gemini")
+        if primary_is_local and fallback_is_cloud and not self.allow_cloud_fallback:
+            logger.warning(
+                f"Cloud-Fallback von lokalem Provider '{primary}' auf "
+                f"'{self.fallback_provider}' ist deaktiviert (allow_cloud_fallback=False)."
+            )
+            return False
+        return True
 
     @property
     def is_cloud_llm(self) -> bool:
@@ -1147,7 +1170,7 @@ class UnifiedLLM:
                 "fallback disabled."
             )
 
-        if not text and self.fallback_provider and self.fallback_provider != primary:
+        if not text and self._can_use_fallback(primary):
             if self.fallback_provider in ("openrouter", "openai", "gemini"):
                 logger.warning(
                     f"⚠️ Switching to cloud fallback provider: {self.fallback_provider}"
@@ -1200,7 +1223,7 @@ class UnifiedLLM:
                 "fallback disabled."
             )
 
-        if not text and self.fallback_provider and self.fallback_provider != primary:
+        if not text and self._can_use_fallback(primary):
             if self.fallback_provider in ("openrouter", "openai", "gemini"):
                 logger.warning(
                     f"⚠️ Switching to cloud fallback provider: {self.fallback_provider}"

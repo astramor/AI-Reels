@@ -147,6 +147,9 @@ class Settings(BaseSettings):
     llama_server_base_url: str = Field(default="http://127.0.0.1:8080/v1", validation_alias="LLAMA_SERVER_BASE_URL")
     ollama_host: str = Field(default="http://127.0.0.1:11434", validation_alias="OLLAMA_HOST")
     llm_fallback_provider: str = Field(default="ollama", validation_alias="LLM_FALLBACK_PROVIDER")
+    allow_cloud_fallback: bool = Field(default=False, validation_alias="ALLOW_CLOUD_FALLBACK")
+    llm_provider_explicit: bool = False
+    model_explicit: bool = False
     llm_timeout: float = Field(default=120.0, validation_alias="LLM_TIMEOUT", gt=0.0)
     llm_max_retries: int = Field(default=2, validation_alias="LLM_MAX_RETRIES", ge=0)
     gemini_request_delay: float = Field(default=0.0, validation_alias="GEMINI_REQUEST_DELAY", ge=0.0)

@@ -121,11 +121,15 @@ def apply_cli_model_overrides(config, args):
     llm_provider = getattr(args, "llm_provider", None)
     if llm_provider:
         config["llm_provider"] = llm_provider
-        config["llm_provider_explicit"] = True
+        config["llm_provider_explicit"] = bool(getattr(args, "provider_explicit", True))
 
     provider = str(llm_provider or config.get("llm_provider") or "ollama").lower()
     if provider == "gemini-api":
         provider = "gemini"
+
+    allow_cloud_fb = getattr(args, "allow_cloud_fallback", None)
+    if allow_cloud_fb is not None:
+        config["allow_cloud_fallback"] = bool(allow_cloud_fb)
 
     if getattr(args, "gemini_api_key", None):
         config["gemini_api_key"] = args.gemini_api_key
@@ -135,12 +139,12 @@ def apply_cli_model_overrides(config, args):
         config["openrouter_api_key_explicit"] = True
     if getattr(args, "llm_model", None):
         _set_model_for_provider(config, provider, args.llm_model)
-        config["model_explicit"] = True
+        config["model_explicit"] = bool(getattr(args, "model_explicit", True))
     if getattr(args, "gemini_model", None):
         config["gemini_model"] = args.gemini_model
         config["gemini_model_explicit"] = True
         if provider == "gemini":
-            config["model_explicit"] = True
+            config["model_explicit"] = bool(getattr(args, "model_explicit", True))
     if getattr(args, "openai_api_key", None):
         config["openai_api_key"] = args.openai_api_key
         config["openai_api_key_explicit"] = True

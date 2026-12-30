@@ -29,6 +29,9 @@ class SummarizerRequest:
     config: str = "config.yaml"
     model: Optional[str] = None
     llm_provider: Optional[str] = None
+    provider_explicit: bool = False
+    model_explicit: bool = False
+    allow_cloud_fallback: Optional[bool] = None
     gemini_api_key: Optional[str] = None
     openrouter_api_key: Optional[str] = None
     openai_api_key: Optional[str] = None
@@ -68,6 +71,9 @@ class SpanBuilderRequest:
     config: str = "config.yaml"
     llm_model: Optional[str] = None
     llm_provider: Optional[str] = None
+    provider_explicit: bool = False
+    model_explicit: bool = False
+    allow_cloud_fallback: Optional[bool] = None
     gemini_api_key: Optional[str] = None
     openrouter_api_key: Optional[str] = None
     openai_api_key: Optional[str] = None
@@ -142,6 +148,9 @@ def generate_reel_spans(
 
     provider = str(getattr(settings_obj, "llm_provider", "ollama") or "ollama")
     active_model = _active_model_for_settings(settings_obj)
+    provider_explicit = bool(getattr(settings_obj, "llm_provider_explicit", False))
+    model_explicit = bool(getattr(settings_obj, "model_explicit", False))
+    allow_cloud_fallback = getattr(settings_obj, "allow_cloud_fallback", None)
 
     if not (highlights_json.exists() and sermon_srt.exists()) or force_rebuild:
         logger.info(f"✨ Einheitlicher Summarizer startet für {srt_path.name}...")
@@ -153,6 +162,9 @@ def generate_reel_spans(
             config=str(config_path),
             model=active_model,
             llm_provider=provider,
+            provider_explicit=provider_explicit,
+            model_explicit=model_explicit,
+            allow_cloud_fallback=allow_cloud_fallback,
             strict_snap_tol=int(getattr(settings_obj, "strict_snap_tol", 8)),
             fix_spelling=bool(getattr(settings_obj, "fix_spelling", False)),
             auto_sermon=bool(auto_sermon),
@@ -199,6 +211,9 @@ def generate_reel_spans(
             config=str(config_path),
             llm_model=active_model,
             llm_provider=provider,
+            provider_explicit=provider_explicit,
+            model_explicit=model_explicit,
+            allow_cloud_fallback=allow_cloud_fallback,
             gemini_model=getattr(settings_obj, "gemini_model", None),
             title_min=getattr(settings_obj, "title_min", 3),
             title_max=getattr(settings_obj, "title_max", 6),

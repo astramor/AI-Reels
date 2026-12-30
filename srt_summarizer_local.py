@@ -408,7 +408,7 @@ def run(args):
     # 1. Provider override must happen BEFORE UnifiedLLM is initialized.
     if args.llm_provider:
         conf["llm_provider"] = args.llm_provider
-        conf["llm_provider_explicit"] = True
+        conf["llm_provider_explicit"] = bool(getattr(args, "provider_explicit", True))
 
     provider = str(conf.get("llm_provider", os.getenv("LLM_PROVIDER", "ollama"))).lower()
     if provider == "gemini-api":
@@ -418,7 +418,7 @@ def run(args):
     # 2. Explicit model override mapped to the active provider's field.
     if args.model:
         _map_model_to_provider_field(conf, provider, args.model)
-        conf["model_explicit"] = True
+        conf["model_explicit"] = bool(getattr(args, "model_explicit", True))
 
     # 3. Explicit API-key overrides win over environment and YAML.
     gemini_key = getattr(args, "gemini_api_key", None)
@@ -433,9 +433,13 @@ def run(args):
     if openai_key:
         conf["openai_api_key"] = openai_key
         conf["openai_api_key_explicit"] = True
+    allow_cloud_fb = getattr(args, "allow_cloud_fallback", None)
+    if allow_cloud_fb is not None:
+        conf["allow_cloud_fallback"] = bool(allow_cloud_fb)
     req_timeout = getattr(args, "timeout", None)
     if req_timeout:
-        conf["llm_timeout"] = req_timeout
+        base_timeout = float(conf.get("llm_timeout", 120.0))
+        conf["llm_timeout"] = min(float(req_timeout), base_timeout)
 
     base_llm = UnifiedLLM(conf)
     llm = base_llm.for_step("summarizer") if hasattr(base_llm, "for_step") else base_llm

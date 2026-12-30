@@ -198,3 +198,95 @@ def test_pipeline_service_selective_single_reel_rerender_preserves_other_deliver
     progress_events = [e for e in events if e.stage == "render" and e.status == "progress"]
     assert [e.pct for e in progress_events] == [50.0, 100.0]
     assert all(e.reel_id == "reel_02" for e in progress_events)
+
+
+def test_generate_reel_spans_preserves_fallback_and_caps_timeout(tmp_path, monkeypatch):
+    import build_highlight_spans as spans_mod
+    import srt_summarizer_local as summ_mod
+    from domains.highlights.pipeline import generate_reel_spans
+
+    srt_file = tmp_path / "sermon.srt"
+    srt_file.write_text("1\n00:00:00,000 --> 00:00:05,000\nHallo Welt.\n", encoding="utf-8")
+    work_dir = tmp_path / "work"
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text("llm_provider: ollama\nllm_timeout: 60.0\n", encoding="utf-8")
+
+    captured_summ_reqs = []
+    captured_confs = []
+
+    def fake_summ_run(req):
+        captured_summ_reqs.append(req)
+        # Verify srt_summarizer_local.run builds UnifiedLLM with non-explicit flags & capped timeout
+
+        class DummyLLM:
+            provider = "ollama"
+            model = "qwen"
+
+            def __init__(self, conf):
+                captured_confs.append(dict(conf))
+
+        monkeypatch.setattr(summ_mod, "UnifiedLLM", DummyLLM)
+        monkeypatch.setattr(summ_mod, "srt_items", lambda _p: [])
+        try:
+            real_run(req)
+        except Exception:
+            pass
+        (work_dir / "highlights.json").write_text("[]", encoding="utf-8")
+        (work_dir / "sermon_predigt.srt").write_text(srt_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+    real_run = summ_mod.run
+    monkeypatch.setattr(summ_mod, "run", fake_summ_run)
+    monkeypatch.setattr(spans_mod, "run_span_builder", lambda req: None)
+
+    settings_obj = Settings(
+        llm_provider="ollama",
+        llm_timeout=60.0,
+        summarizer_timeout=900,
+    )
+    generate_reel_spans(
+        srt_input=srt_file,
+        work_dir=work_dir,
+        settings_obj=settings_obj,
+        config_path=str(cfg_file),
+        force_rebuild=True,
+    )
+
+    assert len(captured_summ_reqs) == 1
+    assert captured_confs, "UnifiedLLM sollte mit einer Config initialisiert worden sein"
+    conf = captured_confs[0]
+    assert conf.get("llm_provider_explicit") is False
+    assert conf.get("model_explicit") is False
+    assert conf["llm_timeout"] <= 60.0
+
+
+def test_ui_provider_override_marks_explicit(tmp_path):
+    from ui.job_manager import JobManager
+
+    input_dir = tmp_path / "input"
+    out_root = tmp_path / "output"
+    input_dir.mkdir()
+    out_root.mkdir()
+
+    seen = {}
+
+    def fake_worker(service: PipelineService, _req: dict):
+        seen["provider"] = service.settings.llm_provider
+        seen["explicit"] = getattr(service.settings, "llm_provider_explicit", None)
+        return {"run_name": "test"}
+
+    mgr = JobManager(
+        input_dir=input_dir,
+        out_root=out_root,
+        base_settings=Settings(llm_provider="ollama"),
+        job_runner=fake_worker,
+    )
+    rec = mgr.start_job({"video_name": "a.mp4", "mode": "editorial", "llm_provider": "gemini"})
+    import time
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and rec.status == "running":
+        time.sleep(0.02)
+
+    assert rec.status == "completed"
+    assert seen["provider"] == "gemini"
+    assert seen["explicit"] is True
