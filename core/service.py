@@ -29,7 +29,7 @@ from domains.highlights.pipeline import generate_reel_spans
 from domains.social.captions import format_reel_markdown_block
 from domains.transcription.processor import SubtitleProcessor
 from domains.transcription.whisperx_runner import build_whisperx_cmd, build_whisperx_env
-from domains.video.hardware import detect_available_nvenc_codecs
+from domains.video.hardware import detect_available_nvenc_codecs, probe_hardware_preflight
 from domains.video.media import get_random_music, probe_wh
 from domains.video.renderer import FFmpegRenderer, RenderJob, run_batch_render
 from domains.vision.tracker import FaceTracker
@@ -115,8 +115,13 @@ class PipelineService:
         self._emit("pipeline", "cancelled", f"Run '{self.cancel_token.run_id}' cancelled.")
 
     def preflight(self) -> Dict[str, Any]:
-        """Validate LLM provider/model/key wiring without network calls."""
-        return UnifiedLLM.from_settings(self.settings).preflight_check()
+        """Validate LLM provider/model/key wiring and local hardware without network calls."""
+        report = UnifiedLLM.from_settings(self.settings).preflight_check()
+        report["hardware"] = probe_hardware_preflight(
+            require_cuda=str(self.settings.whisper_device).lower() == "cuda",
+            require_nvenc=bool(self.settings.nvenc),
+        )
+        return report
 
     def open_workspace(
         self,

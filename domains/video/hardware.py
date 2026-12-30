@@ -3,8 +3,10 @@
 
 import logging
 import re
-from typing import List
-from core.commands import run_command
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from core.commands import resolve_venv_binary, run_command
 
 # Standard Logger
 logger = logging.getLogger(__name__)
@@ -83,3 +85,84 @@ def get_best_video_codec(prefer_nvenc: bool = True) -> str:
             logger.warning(f"Error checking NVENC, falling back to CPU: {e}")
             
     return "libx264"
+
+
+def _probe_nvidia_gpu() -> Optional[Dict[str, Any]]:
+    """Query the first NVIDIA GPU name and VRAM stats via nvidia-smi (best-effort)."""
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        res = run_command(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.free,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            check=False,
+            capture_output=True,
+            timeout=5.0,
+        )
+        if not res.success or not res.stdout.strip():
+            return None
+        first_line = res.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in first_line.split(",")]
+        if len(parts) < 3:
+            return {"name": parts[0], "vram_free_mb": None, "vram_total_mb": None}
+        return {
+            "name": parts[0],
+            "vram_free_mb": int(float(parts[1])),
+            "vram_total_mb": int(float(parts[2])),
+        }
+    except Exception as exc:
+        logger.debug(f"nvidia-smi probe failed: {exc}")
+        return None
+
+
+def probe_hardware_preflight(
+    *,
+    require_cuda: bool = False,
+    require_nvenc: bool = False,
+) -> Dict[str, Any]:
+    """Check FFmpeg, WhisperX binary, NVIDIA GPU/VRAM, and NVENC without raising."""
+    warnings: List[str] = []
+    errors: List[str] = []
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    if not ffmpeg_path:
+        errors.append("FFmpeg nicht im PATH gefunden.")
+
+    whisperx_candidate = resolve_venv_binary("whisperx")
+    whisperx_path: Optional[str] = None
+    if whisperx_candidate and (
+        Path(whisperx_candidate).is_file() or shutil.which(whisperx_candidate)
+    ):
+        whisperx_path = whisperx_candidate
+    else:
+        errors.append("WhisperX-Binary nicht gefunden (venv/PATH).")
+
+    gpu = _probe_nvidia_gpu()
+    if require_cuda and gpu is None:
+        warnings.append(
+            "CUDA angefordert, aber keine NVIDIA-GPU über nvidia-smi gefunden."
+        )
+
+    nvenc_codecs: List[str] = []
+    if ffmpeg_path:
+        try:
+            nvenc_codecs = detect_available_nvenc_codecs()
+        except Exception as exc:
+            warnings.append(f"NVENC-Prüfung fehlgeschlagen: {exc}")
+    if require_nvenc and "h264_nvenc" not in nvenc_codecs:
+        warnings.append(
+            "NVENC angefordert, aber 'h264_nvenc' ist nicht verfügbar (Fallback auf libx264)."
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "ffmpeg": ffmpeg_path,
+        "whisperx": whisperx_path,
+        "gpu": gpu,
+        "nvenc_codecs": nvenc_codecs,
+        "warnings": warnings,
+        "errors": errors,
+    }
