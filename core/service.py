@@ -150,6 +150,30 @@ class PipelineService:
                 json_path = cand_json
         return {"srt": srt_path, "json": json_path}
 
+    def _transcription_hash(self, workspace: RunWorkspace) -> str:
+        return workspace.compute_stage_hash(
+            {
+                "whisper_model": self.settings.whisper_model,
+                "whisper_language": self.settings.whisper_language,
+                "align_model": self.settings.align_model,
+                "diarization_enabled": self.settings.diarization_enabled,
+            }
+        )
+
+    def _editorial_hash(self, workspace: RunWorkspace) -> str:
+        return workspace.compute_stage_hash(
+            {
+                "llm_provider": self.settings.llm_provider,
+                "target_count": self.settings.target_count,
+                "max_highlights": self.settings.max_highlights,
+                "span_min": self.settings.span_min,
+                "span_max": self.settings.span_max,
+                "title_min": self.settings.title_min,
+                "title_max": self.settings.title_max,
+                "spelling_mode": self.settings.spelling_mode,
+            }
+        )
+
     def transcribe(
         self,
         video_path: Path,
@@ -161,9 +185,15 @@ class PipelineService:
         self.cancel_token.raise_if_cancelled("before transcription")
         video = Path(video_path).resolve()
         found = self._find_transcription(workspace, video)
-        if found["srt"] and found["json"] and not (force or workspace.force_rebuild):
+        t_hash = self._transcription_hash(workspace)
+        if (
+            not (force or workspace.force_rebuild)
+            and found["srt"]
+            and found["json"]
+            and workspace.is_stage_fresh("transcription", t_hash, [found["srt"], found["json"]])
+        ):
             self._emit("transcription", "done", "Vorhandene Transkription wiederverwendet.", pct=100.0)
-            workspace.log_step("Transcription", "SKIPPED", details="Artifacts already exist")
+            workspace.log_step("Transcription", "SKIPPED", details="Stage hash matches")
             return found
 
         self._emit("transcription", "start", f"Starte WhisperX für {video.name}...", pct=0.0)
@@ -185,14 +215,6 @@ class PipelineService:
             raise
 
         found = self._find_transcription(workspace, video)
-        t_hash = workspace.compute_stage_hash(
-            {
-                "whisper_model": self.settings.whisper_model,
-                "whisper_language": self.settings.whisper_language,
-                "align_model": self.settings.align_model,
-                "diarization_enabled": self.settings.diarization_enabled,
-            }
-        )
         workspace.mark_stage_complete(
             "transcription",
             t_hash,
@@ -217,14 +239,52 @@ class PipelineService:
     ) -> Dict[str, Any]:
         """Run highlight summarization, bidirectional cutting, titles, and captions."""
         self.cancel_token.raise_if_cancelled("before editorial")
+        editorial_hash = self._editorial_hash(workspace)
+        force_effective = bool(force or workspace.force_rebuild)
+
+        if not force_effective:
+            manifest = workspace.load_manifest()
+            editorial_stage = (manifest.get("stages") or {}).get("editorial") or {}
+            editorial_outputs = (
+                editorial_stage.get("outputs") if isinstance(editorial_stage, dict) else {}
+            ) or {}
+            if editorial_outputs.get("manual_edit") and workspace.spans_json_path.exists():
+                spans = self.load_spans(workspace)
+                self._emit(
+                    "editorial",
+                    "warning",
+                    "Manuell bearbeitete Spans bleiben erhalten (force=True zum Überschreiben).",
+                    pct=100.0,
+                    data={"spans": spans},
+                )
+                workspace.log_step("LLM Highlights", "SKIPPED", details="Manual edits preserved")
+                return {"spans": spans, "artifacts": {"spans_json": workspace.spans_json_path}}
+
+            if workspace.is_stage_fresh(
+                "editorial",
+                editorial_hash,
+                [workspace.spans_json_path, workspace.highlights_json_path],
+            ):
+                spans = self.load_spans(workspace)
+                self._emit(
+                    "editorial",
+                    "done",
+                    "Vorhandene Editorial-Ergebnisse wiederverwendet.",
+                    pct=100.0,
+                    data={"spans": spans},
+                )
+                workspace.log_step("LLM Highlights", "SKIPPED", details="Stage hash matches")
+                return {"spans": spans, "artifacts": {"spans_json": workspace.spans_json_path}}
+
         self._emit("editorial", "start", f"Analysiere Highlights & Spans aus {Path(srt_input).name}...", pct=0.0)
         t_start = time.time()
+        had_existing = workspace.spans_json_path.exists() or workspace.highlights_json_path.exists()
         res = generate_reel_spans(
             srt_input=Path(srt_input),
             work_dir=workspace.editorial_dir,
             settings_obj=self.settings,
             transcription_json=Path(transcription_json) if transcription_json else None,
-            force_rebuild=force or workspace.force_rebuild,
+            force_rebuild=force_effective or had_existing,
             church_yaml=church_yaml,
             captions_out=workspace.captions_md_path,
             preview_out=workspace.preview_html_path,
@@ -236,18 +296,6 @@ class PipelineService:
             workspace.sync_social_copy(Path(res["captions_md"]))
 
         spans = self.load_spans(workspace)
-        editorial_hash = workspace.compute_stage_hash(
-            {
-                "llm_provider": self.settings.llm_provider,
-                "target_count": self.settings.target_count,
-                "max_highlights": self.settings.max_highlights,
-                "span_min": self.settings.span_min,
-                "span_max": self.settings.span_max,
-                "title_min": self.settings.title_min,
-                "title_max": self.settings.title_max,
-                "spelling_mode": self.settings.spelling_mode,
-            }
-        )
         workspace.mark_stage_complete(
             "editorial",
             editorial_hash,
@@ -335,6 +383,11 @@ class PipelineService:
         save_json(workspace.spans_json_path, normalized, overwrite=True)
         save_text(workspace.captions_md_path, "\n".join(md_blocks), overwrite=True)
         generate_review_preview_html(normalized, workspace.preview_html_path)
+        workspace.mark_stage_complete(
+            "editorial",
+            self._editorial_hash(workspace),
+            outputs={"spans_count": len(normalized), "manual_edit": True},
+        )
         self._emit("editorial", "done", f"{len(normalized)} Spans & Captions gespeichert.")
 
         return {

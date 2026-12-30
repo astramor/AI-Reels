@@ -451,3 +451,111 @@ def test_ui_provider_override_marks_explicit(tmp_path):
     assert rec.status == "completed"
     assert seen["provider"] == "gemini"
     assert seen["explicit"] is True
+
+
+def test_curate_and_cut_rebuilds_when_config_hash_changes(tmp_path, monkeypatch):
+    video = tmp_path / "sermon.mp4"
+    video.write_bytes(b"fake-video")
+    srt_file = tmp_path / "sermon.srt"
+    srt_file.write_text("1\n00:00:00,000 --> 00:00:05,000\nHallo.\n", encoding="utf-8")
+
+    calls = []
+
+    def fake_generate_reel_spans(**kwargs):
+        calls.append(bool(kwargs.get("force_rebuild")))
+        work_dir = Path(kwargs["work_dir"])
+        work_dir.mkdir(parents=True, exist_ok=True)
+        (work_dir / "highlights.json").write_text("[]", encoding="utf-8")
+        (work_dir / "reel_spans.json").write_text("[]", encoding="utf-8")
+        return {"captions_md": None}
+
+    monkeypatch.setattr("core.service.generate_reel_spans", fake_generate_reel_spans)
+
+    svc_v1 = PipelineService(settings_obj=Settings(llm_provider="ollama", target_count=4))
+    ws = svc_v1.open_workspace(video, out_root=tmp_path / "output")
+    svc_v1.curate_and_cut(ws, srt_input=srt_file)
+    assert calls == [False]
+
+    # Same config -> stage is fresh, LLM call skipped completely
+    svc_v1.curate_and_cut(ws, srt_input=srt_file)
+    assert calls == [False]
+
+    # Changed target_count -> stage stale, force_rebuild=True passed
+    svc_v2 = PipelineService(settings_obj=Settings(llm_provider="ollama", target_count=6))
+    svc_v2.curate_and_cut(ws, srt_input=srt_file)
+    assert calls == [False, True]
+
+
+def test_curate_and_cut_preserves_manual_edits_unless_forced(tmp_path, monkeypatch):
+    video = tmp_path / "sermon.mp4"
+    video.write_bytes(b"fake-video")
+    srt_file = tmp_path / "sermon.srt"
+    srt_file.write_text("1\n00:00:00,000 --> 00:00:05,000\nHallo.\n", encoding="utf-8")
+
+    calls = []
+
+    def fake_generate_reel_spans(**kwargs):
+        calls.append(bool(kwargs.get("force_rebuild")))
+        return {"captions_md": None}
+
+    monkeypatch.setattr("core.service.generate_reel_spans", fake_generate_reel_spans)
+
+    events = []
+    svc = PipelineService(
+        settings_obj=Settings(llm_provider="ollama", target_count=6, span_min=15, max_window=60.0),
+        event_callback=events.append,
+    )
+    ws = svc.open_workspace(video, out_root=tmp_path / "output")
+    svc.save_edited_spans(
+        ws,
+        [
+            {
+                "reel_id": "reel_01",
+                "start": "00:00:05.000",
+                "end": "00:00:25.000",
+                "title": "Manueller Titel",
+                "monday": {"headline": "M", "body": "B"},
+                "friday": {"headline": "F", "body": "B"},
+                "finalized": True,
+            }
+        ],
+    )
+
+    res = svc.curate_and_cut(ws, srt_input=srt_file)
+    assert calls == []
+    assert res["spans"][0]["title"] == "Manueller Titel"
+    assert any(e.stage == "editorial" and e.status == "warning" for e in events)
+
+    # Explicit force=True overrides manual edit guard
+    svc.curate_and_cut(ws, srt_input=srt_file, force=True)
+    assert calls == [True]
+
+
+def test_transcribe_rebuilds_when_whisper_model_changes(tmp_path, monkeypatch):
+    video = tmp_path / "sermon.mp4"
+    video.write_bytes(b"fake-video")
+
+    calls = []
+
+    def fake_streaming(cmd, **_kwargs):
+        calls.append(cmd)
+        out_dir = Path(cmd[cmd.index("--output_dir") + 1])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"{video.stem}.srt").write_text("1\n00:00:00,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+        (out_dir / f"{video.stem}.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr("core.service.run_command_streaming", fake_streaming)
+
+    svc_v1 = PipelineService(settings_obj=Settings(whisper_model="small"))
+    ws = svc_v1.open_workspace(video, out_root=tmp_path / "output")
+    svc_v1.transcribe(video, ws)
+    assert len(calls) == 1
+
+    # Same whisper model -> fresh, reused
+    svc_v1.transcribe(video, ws)
+    assert len(calls) == 1
+
+    # Different whisper model -> stale, re-runs
+    svc_v2 = PipelineService(settings_obj=Settings(whisper_model="large-v3"))
+    svc_v2.transcribe(video, ws)
+    assert len(calls) == 2
