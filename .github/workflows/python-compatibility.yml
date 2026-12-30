@@ -20,24 +20,24 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
         with:
-          version: "0.5.14"
+          version: "0.9.3"
           python-version: ${{ matrix.python-version }}
 
       - name: Check if lockfile is up to date
         run: uv lock --check
 
       - name: Install the project
-        run: uv sync --dev
+        run: uv sync --dev --extra gui
 
       - name: Compile check
         run: |
-          uv run python -m compileall -q core domains main.py batch_reels.py build_highlight_spans.py srt_summarizer_local.py video_highlight_pipeline_smart.py check_models.py
+          uv run --no-sync python -m compileall -q core domains main.py batch_reels.py build_highlight_spans.py srt_summarizer_local.py video_highlight_pipeline_smart.py check_models.py
 
       - name: Ruff lint (advisory until pre-existing F401s are cleaned)
         continue-on-error: true
-        run: uv run --with ruff ruff check .
+        run: uv run --with ruff==0.17.7 ruff check .
 
       - name: Run pytest
         env:
           OPENAI_API_KEY: testenv
-        run: uv run pytest -q
+        run: uv run --no-sync pytest -q
